@@ -1,4 +1,4 @@
-# Welcome to the ShannonBase wiki!
+# Welcome to the ShannonBase
 ## Introduction
 ## Features
 ## Getting Started
