@@ -4,6 +4,9 @@ Shannonbase is the only fully managed database service that combines transaction
 ![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/9deaa78b-c5ca-44da-ad03-235d9958e626)
 
 ## Features
+* Transaction workload process
+* Analytical workloads process
+  In shannonbase, it employes a novel engnine, named IMCS(in-memory column store) to process all AP workloads.
 
 ## Getting Started
 * How to build ShannonBase from source code
