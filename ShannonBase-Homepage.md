@@ -1,7 +1,10 @@
 # Welcome to the ShannonBase
 ## Introduction
 Shannonbase is the only fully managed database service that combines transactions, analytics, and machine learning services into one MySQL Database, without the complexity, latency, and cost of ETL duplication.Shannonbase will include Lakehouse, letting users query half a petabyte of data in object storage—in a variety of file formats, such as CSV, Parquet, and export files from other databases. Customers can leverage the benefits of HTAP even when their data is stored outside a MySQL database.
+![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/9deaa78b-c5ca-44da-ad03-235d9958e626)
+
 ## Features
+
 ## Getting Started
 * How to build ShannonBase from source code
 step 1: clone the source code from Shannonbase Repo
