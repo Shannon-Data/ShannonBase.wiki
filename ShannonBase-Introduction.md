@@ -117,6 +117,7 @@ step 3: Queries.
 
 
 ## Releases
+ver 0.1, 2024-01-29
 
 1: Rapid Supported
 
@@ -141,4 +142,6 @@ The following types has been supported in shannon rapid engine. (will be updated
 > 2: time
 
 > 3: datetime
+
+---
 
