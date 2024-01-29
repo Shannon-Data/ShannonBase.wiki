@@ -73,7 +73,6 @@ step 3: run cmake
   -DDEFAULT_SET=community \
   -DWITH_UNIT_TESTS=OFF \
   [-DENABLE_GCOV=1 \ |
-  -DWITH_DEBUG=1 \   | 
   -DWITH_ASAN=1 \    | 
   ]
   -DCOMPILATION_COMMENT="MySQL Community Server, and Shannon Data AI Alpha V.- (GPL)" 
