@@ -117,3 +117,28 @@ step 3: Queries.
 
 
 ## Releases
+
+1: Rapid Supported
+
+2: Supported Type
+The following types has been supported in shannon rapid engine. (will be updated in future)
+
+* Numeric
+> 1: Integer
+
+> 2: double
+
+* String
+> 1: char
+
+> 2: varchar
+
+> 3: text
+
+*Datetime
+> 1: date
+
+> 2: time
+
+> 3: datetime
+
