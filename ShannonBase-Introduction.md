@@ -39,6 +39,103 @@ mysql> show engines;
 
 ```
 
+* Added new catalog table
+
+1： performance_schema.rpd_column_id
+
+The rpd_column_id table provides information about columns of tables that are loaded in ShannBase.
+
+The rpd_column_id table has these columns:
+
+ID
+
+A unique identifier for the column.
+
+TABLE_ID
+
+The ID of the table to which the column belongs.
+
+COLUMN_NAME
+
+The column name.
+
+2: performance_schema.rpd_columns
+
+The rpd_columns table provides column encoding information for columns of tables loaded in ShannonBase.
+
+The rpd_columns table has these columns:
+
+TABLE_ID
+
+A unique identifier for the table.
+
+COLUMN_ID
+
+A unique identifier for the table column.
+
+NDV
+
+The number of distinct values in the column.
+
+ENCODING
+
+The type of encoding used.
+
+DATA_PLACEMENT_INDEX
+
+None
+
+DICT_SIZE_BTYES
+
+The dictionary size per column, in row count.
+```
+Database changed
+mysql> alter table tt5 secondary_load;
+Query OK, 3 rows affected (0.08 sec)
+
+mysql> alter table tt51 secondary_load;
+ERROR 1146 (42S02): Table 'test.tt51' doesn't exist
+mysql> alter table tt1 secondary_load;
+Query OK, 3 rows affected (0.07 sec)
+
+mysql> select * from performance_schema.rpd_columns;
++----------+-----------+-----+----------+----------------------+-----------------+
+| TABLE_ID | COLUMN_ID | NDV | ENCODING | DATA_PLACEMENT_INDEX | DICT_SIZE_BTYES |
++----------+-----------+-----+----------+----------------------+-----------------+
+|       93 |         0 |   0 | N/A      |                    0 |               0 |
+|       93 |         1 |   0 | SORTED   |                    0 |              25 |
+|       93 |         2 |   0 | N/A      |                    0 |               0 |
+|       93 |         3 |   0 | SORTED   |                    0 |              25 |
+|      106 |         0 |   0 | N/A      |                    0 |               0 |
+|      106 |         1 |   0 | N/A      |                    0 |               3 |
+|      106 |         2 |   0 | N/A      |                    0 |               0 |
+|      106 |         3 |   0 | N/A      |                    0 |               2 |
+|      102 |         0 |   0 | N/A      |                    0 |               0 |
+|      102 |         1 |   0 | N/A      |                    0 |               3 |
+|      102 |         2 |   0 | N/A      |                    0 |               0 |
+|      102 |         3 |   0 | N/A      |                    0 |               2 |
++----------+-----------+-----+----------+----------------------+-----------------+
+12 rows in set (0.00 sec)
+
+mysql> select * from performance_schema.rpd_column_id;
++----+----------+-------------+
+| ID | TABLE_ID | COLUMN_NAME |
++----+----------+-------------+
+|  0 |       93 | N_NATIONKEY |
+|  1 |       93 | N_NAME      |
+|  2 |       93 | N_REGIONKEY |
+|  3 |       93 | N_COMMENT   |
+|  0 |      106 | score       |
+|  1 |      106 | name        |
+|  2 |      106 | id          |
+|  3 |      106 | gender      |
+|  0 |      102 | score       |
+|  1 |      102 | name        |
+|  2 |      102 | id          |
+|  3 |      102 | gender      |
++----+----------+-------------+
+
+```
 
 ## Getting Started
 * How to build ShannonBase from source code
@@ -143,4 +240,5 @@ The following types has been supported in shannon rapid engine. (will be updated
 > 3: datetime
 
 ---
+
 
