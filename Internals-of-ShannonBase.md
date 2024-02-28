@@ -884,6 +884,7 @@ Chunk::Chunk(Field *field) {
 
 #### 2.3.5 Index Table Scan
 
+### 2.4 Storage Interface Of Rapid
 
 # Run MTRs
 MySQL test cases are used to make sure 
