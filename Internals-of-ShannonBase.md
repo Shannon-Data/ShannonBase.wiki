@@ -257,6 +257,31 @@ void ha_innobase::build_template(bool whole_row) {
   ...
 ```
 
+### Filling `TRX_ID` in InnoDB
+```
+void row_sel_field_store_in_mysql_format_func(
+    byte *dest, const mysql_row_templ_t *templ, const dict_index_t *index,
+    ulint field_no,  const byte *data,
+    ulint len , ulint sec_field) {
+   ...
+       case DATA_SYS_CHILD:
+    case DATA_SYS:
+      /* These column types should never be shipped to MySQL. But, in Shannon,
+         we will retrieve trx id to MySQL. */
+      switch (prtype & DATA_SYS_PRTYPE_MASK) {
+         case DATA_TRX_ID:
+             id = mach_read_from_6(data);
+             memcpy(dest, &id, sizeof(ib_id_t));
+             break;
+         case DATA_ROW_ID:
+         case DATA_ROLL_PTR:
+           assert(0);
+           break;
+      }
+      break;
+   ...
+```
+
 # Run MTRs
 MySQL test cases are used to make sure 
 ```
