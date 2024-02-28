@@ -884,8 +884,15 @@ Chunk::Chunk(Field *field) {
 
 #### 2.3.5 Index Table Scan
 
-### 2.4 Storage Interface Of Rapid
 
+### 2.4 Storage Interface Of Rapid
+Rapid Engine handler provides an interface to SQL layer. in this impl full table scan, `rnd_next` and index table scan, `index_read`, `index_next`. 
+And, we also support ICP in rapid engine.
+
+```
+class ha_rapid : public handler {
+
+```
 # Run MTRs
 MySQL test cases are used to make sure 
 ```
