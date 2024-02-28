@@ -85,7 +85,50 @@ The following picture illustrates the internal layout of a row in innodb engine.
 When a row loaded into ShannonBase Rapid Engine, it's divided into parts, each field stored as an independent file. 
 ![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/8c11ada6-e327-4a8a-91a4-09684d262bde)
 
-In order to identify the visibility of a columar, a `trx_id` was attached, which got from its row information. 
+In order to identify the visibility of a columar, a `TRX_ID` was attached, which got from its row information. An invisible field, `Field_sys_trx_id`, employed into Shannonbase to store the `TRX_ID` when we do full table scan in `alter table xxx secondary_load` executing stage.
+
+```
+/**
+ Field_sys_trx_id represented as an system column DB_TRX_ID  used for getting
+ trx_id value from innodb to SQL.
+ * */
+class Field_sys_trx_id : public Field_longlong {
+ public:
+  using Field_longlong::store;
+  static const int PACK_LENGTH_TRX_ID = MAX_DB_TRX_ID_WIDTH;
+
+  Field_sys_trx_id(uchar *ptr_arg, uint32 len_arg)
+      : Field_longlong(ptr_arg, len_arg, nullptr, 0, 0, "DB_TRX_ID", 0, false)
+  {
+    stored_in_db = false;
+    set_hidden(dd::Column::enum_hidden_type::HT_HIDDEN_SE);
+    set_column_format(COLUMN_FORMAT_TYPE_DEFAULT);
+    set_flag(NO_DEFAULT_VALUE_FLAG);
+    stored_in_db = true;
+  }
+  Field_sys_trx_id(uint32 len_arg, bool is_nullable_arg,
+                   const char *field_name_arg, bool unsigned_arg)
+      : Field_longlong(nullptr, len_arg, is_nullable_arg ? &dummy_null_buffer : nullptr,
+		      0, 0, field_name_arg, 0, unsigned_arg)
+  {
+    stored_in_db = false;
+    set_hidden(dd::Column::enum_hidden_type::HT_HIDDEN_SE);
+    set_column_format(COLUMN_FORMAT_TYPE_DEFAULT);
+    set_flag(NO_DEFAULT_VALUE_FLAG);
+    stored_in_db = true;
+  }
+  type_conversion_status store(longlong nr, bool unsigned_val) final;
+  enum_field_types type() const final { return MYSQL_TYPE_DB_TRX_ID; }
+  uint32 pack_length() const final { return PACK_LENGTH_TRX_ID; }
+  void sql_type(String &str) const final;
+  Field_sys_trx_id *clone(MEM_ROOT *mem_root) const final {
+    assert(type() == MYSQL_TYPE_DB_TRX_ID);
+    return new (mem_root) Field_sys_trx_id(*this);
+  }
+  longlong val_int() const final;
+};
+
+```
 
 
 # Run MTRs
