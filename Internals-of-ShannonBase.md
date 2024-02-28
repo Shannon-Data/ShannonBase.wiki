@@ -1220,9 +1220,11 @@ using a double type id instead.
 In loading table stage, a text or string value of a field will be processed by local dictionar instance to process via invoking `Dictionary::store.
 it returns an double value as string value's id, and this id stored in rapid.
 
-In reading table stage, we get the string text by its id via location dictionary. Before using local dictionary process it, all string texts are compressed via zstd or lz4, etc according its field encoding type.
+In reading table stage, we get the string text by its id via location dictionary. Before using local dictionary process it, all string texts are compressed via `zstd` or `lz4`, etc according its field encoding type.
 
 ```
+  std::string comment(field->comment.str);
+  std::transform(comment.begin(), comment.end(), comment.begin(), ::toupper);
   if (std::regex_search(comment.c_str(), column_encoding_patt)) {
     if (comment.find("SORTED") != std::string::npos)
       m_header->m_encoding_type = Compress::Encoding_type::SORTED;
