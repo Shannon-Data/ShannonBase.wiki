@@ -129,7 +129,7 @@ class Field_sys_trx_id : public Field_longlong {
 };
 
 ```
-
+### Filling the `TABLE_SHARE`
 
 # Run MTRs
 MySQL test cases are used to make sure 
