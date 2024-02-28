@@ -884,6 +884,7 @@ Chunk::Chunk(Field *field) {
 
 #### 2.3.5 Index Table Scan
 
+#### 2.3.6 Index Condition pushdown to Rapid
 
 ### 2.4 Storage Interface Of Rapid
 Rapid Engine handler provides an interface to SQL layer. in this impl full table scan, `rnd_next` and index table scan, `index_read`, `index_next`. 
