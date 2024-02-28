@@ -925,6 +925,27 @@ Item *ha_rapid::idx_cond_push(uint keyno, Item *idx_cond)
   /* We will evaluate the condition entirely */
   return nullptr;
 }
+
+/**
+Index Condition Pushdown interface implementation */
+
+/** Shannon Rapid index push-down condition check
+ @return ICP_NO_MATCH, ICP_MATCH, or ICP_OUT_OF_RANGE */
+ICP_RESULT
+shannon_rapid_index_cond(ha_rapid *h) /*!< in/out: pointer to ha_rapid */
+{
+  DBUG_TRACE;
+
+  assert(h->pushed_idx_cond);
+  assert(h->pushed_idx_cond_keyno != MAX_KEY);
+
+  if (h->end_range && h->compare_key_icp(h->end_range) > 0) {
+    /* caller should return HA_ERR_END_OF_FILE already */
+    return ICP_OUT_OF_RANGE;
+  }
+
+  return h->pushed_idx_cond->val_int() ? ICP_MATCH : ICP_NO_MATCH;
+}
 ```
 
 
