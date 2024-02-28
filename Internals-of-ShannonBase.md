@@ -880,6 +880,10 @@ Chunk::Chunk(Field *field) {
 
 #### 2.3.3 ART index
 
+#### 2.3.4 Full Table Scan
+
+#### 2.3.5 Index Table Scan
+
 
 # Run MTRs
 MySQL test cases are used to make sure 
