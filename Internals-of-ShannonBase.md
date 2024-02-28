@@ -1213,6 +1213,29 @@ int ha_rapid::unload_table(const char *db_name, const char *table_name,
 }
 ```
 
+### 2.6 Local dictionary
+Each of Cus has a local dictionary, which is used to keep a dictionary of compressed string. In rapid, we dont store the string or text natviely, just 
+using a double type id instead.
+
+In loading table stage, a text or string value of a field will be processed by local dictionar instance to process via invoking `Dictionary::store.
+it returns an double value as string value's id, and this id stored in rapid.
+
+In reading table stage, we get the string text by its id via location dictionary. Before using local dictionary process it, all string texts are compressed via zstd or lz4, etc according its field encoding type.
+
+```
+  if (std::regex_search(comment.c_str(), column_encoding_patt)) {
+    if (comment.find("SORTED") != std::string::npos)
+      m_header->m_encoding_type = Compress::Encoding_type::SORTED;
+    else if (comment.find("VARLEN") != std::string::npos)
+      m_header->m_encoding_type = Compress::Encoding_type::VARLEN;
+  } else
+    m_header->m_encoding_type = Compress::Encoding_type::NONE;
+  m_header->m_local_dict =
+      std::make_unique<Compress::Dictionary>(m_header->m_encoding_type);
+```
+
+
+
 # Run MTRs
 MySQL test cases are used to make sure 
 ```
