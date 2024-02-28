@@ -129,7 +129,42 @@ class Field_sys_trx_id : public Field_longlong {
 };
 
 ```
-### Filling the `TABLE_SHARE`
+### Filling the ghost column
+
+In open table stage, MySQL will filling the `TABLE_SHARE` from `dd`. Therefore, in order to keep `TRX_ID`, we need add a ghost column, 'Field_sys_trx_id' to the end of all use defined field.  In `open_table_from_share`, we allocate an extra `Field` to keep `Field_sys_trx_id`.
+```
+int  open_table_from_share(THD *thd, TABLE_SHARE *share, const char *alias,
+                          uint db_stat, uint prgflag, uint ha_open_flags,
+                          TABLE *outparam, bool is_create_table,
+                          const dd::Table *table_def_param) {
+   ...
+  //Here we need an extra space to store 'ghost' column from table_share.
+  if (!(field_ptr = root->ArrayAlloc<Field *>(share->fields + 1 + 1)))
+    goto err; /* purecov: inspected */
+  ...
+```
+
+After that, MySQL will fill all the allocated `Fields` information by `fill_columns_from_dd`. When all user defined columns are filled, we will add and fill the ghost column.
+```
+  bool is_in_upgrade = dd::upgrade_57::in_progress();
+  bool is_system_objs = is_system_object(share->db.str, share->table_name.str);
+  /*we dont add the extra file for system table or in upgrading phase.*/
+  if (!is_in_upgrade && !is_system_objs){
+    Create_field db_trx_id_field;
+    db_trx_id_field.sql_type = MYSQL_TYPE_DB_TRX_ID;
+    db_trx_id_field.is_nullable = db_trx_id_field.is_zerofill = false;
+    db_trx_id_field.is_unsigned = true;
+    Field *sys_trx_id_field = make_field(db_trx_id_field, share, "MYSQL_TYPE_DB_TRX_ID",
+                                                    MAX_DB_TRX_ID_WIDTH, rec_pos, null_pos, 0);
+    sys_trx_id_field->set_field_index(field_nr);
+    share->field[field_nr] = sys_trx_id_field;
+    assert (sys_trx_id_field->pack_length_in_rec() == MAX_DB_TRX_ID_WIDTH);
+    //rec_pos += share->field[field_nr]->pack_length_in_rec();
+    field_nr++;
+    assert(share->fields + 1 == field_nr);
+  }
+```
+
 
 # Run MTRs
 MySQL test cases are used to make sure 
