@@ -258,6 +258,17 @@ void ha_innobase::build_template(bool whole_row) {
 ```
 
 ### Filling `TRX_ID` in InnoDB
+In InnoDB `row_sel_field_store_in_mysql_format` function, It transform a row in innodb format to mysql format. 
+```
+/** Convert a non-SQL-NULL field from Innobase format to MySQL format. */
+static inline void row_sel_field_store_in_mysql_format(
+    byte *dest, const mysql_row_templ_t *templ, const dict_index_t *idx,
+    ulint field, const byte *src, ulint len, ulint sec) {
+  row_sel_field_store_in_mysql_format_func(
+      dest, templ, idx, field,  src, len , sec);
+}
+```
+
 ```
 void row_sel_field_store_in_mysql_format_func(
     byte *dest, const mysql_row_templ_t *templ, const dict_index_t *index,
