@@ -129,7 +129,7 @@ class Field_sys_trx_id : public Field_longlong {
 };
 
 ```
-### Filling the ghost column
+### Adding and Filling the ghost column
 
 In open table stage, MySQL will filling the `TABLE_SHARE` from `dd`. Therefore, in order to keep `TRX_ID`, we need add a ghost column, 'Field_sys_trx_id' to the end of all use defined field.  In `open_table_from_share`, we allocate an extra `Field` to keep `Field_sys_trx_id`.
 ```
@@ -166,6 +166,9 @@ After that, MySQL will fill all the allocated `Fields` information by `fill_colu
 ```
 
 By now, all the tables should have an extra invisible column, `Field_sys_trx_id`.
+
+### Building the template for InnoDB
+
 
 # Run MTRs
 MySQL test cases are used to make sure 
