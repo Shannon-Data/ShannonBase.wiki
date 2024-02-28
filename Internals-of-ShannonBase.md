@@ -879,8 +879,10 @@ Chunk::Chunk(Field *field) {
 ```
 
 #### 2.3.3 ART index
+Adaptive Radix Tree from https://github.com/armon/libart is introuduced into Rpaid. For more information about ART pls refer to the corresponding papers or soemthing else.
 
 #### 2.3.4 Full Table Scan
+The baisc table operation of Rapid engine is full table scan. 
 
 #### 2.3.5 Index Table Scan
 
