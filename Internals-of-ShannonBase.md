@@ -1141,7 +1141,7 @@ To check primary key missing or not, and the primary key MUST be NOT `secondary 
   }
 ```
 
-At final step, do innodb table scan to get every rows, and write it into the corresponding Cus.
+At final step, do innodb table scan to get each of rows, and write it into the corresponding Cus.
 
 ```
   while ((tmp = table_arg.file->ha_rnd_next(table_arg.record[0])) != HA_ERR_END_OF_FILE) {
