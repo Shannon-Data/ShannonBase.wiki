@@ -235,7 +235,8 @@ static bool find_record_length(const dd::Table &table, size_t min_length,
 By now, all the tables should have an extra invisible column, `Field_sys_trx_id`.
 
 ### Building the template for InnoDB
-
+The template is used in fast retrieval of just those column values MySQL needs in its processing. It used by `m_prebuilt` when we start to scan data in
+innodb.
 
 # Run MTRs
 MySQL test cases are used to make sure 
