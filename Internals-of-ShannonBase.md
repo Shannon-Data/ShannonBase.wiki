@@ -1099,6 +1099,93 @@ class ha_rapid : public handler {
 ```
 
 ### 2.5 Load/Unload Table in Secondary Engine.
+The first step of using rapid is to load InnoDB tables into rapid by executing `alter table xxx secondary_load` coammand. When this commande executed, it will invoke the following code in `ha_shannon_rapid.cc`.
+```
+int ha_rapid::load_table(const TABLE &table_arg) {
+
+```
+In `ha_rapid::load_table`, at first, to check whether this table has been loaded into or not. If it's, then return, Otherwise, do loading.
+```
+  if (shannon_loaded_tables->get(table_arg.s->db.str, table_arg.s->table_name.str) != nullptr) {
+    std::ostringstream err;
+    err << table_arg.s->db.str << "." <<table_arg.s->table_name.str << " already loaded";
+    my_error(ER_SECONDARY_ENGINE_LOAD, MYF(0), err.str().c_str());
+    return HA_ERR_GENERIC;
+  }
+```
+
+After that to check type of every field is supported or not.
+```
+  for (uint idx =0; idx < table_arg.s->fields; idx ++) {
+    Field* key_field = *(table_arg.field + idx);
+    if (!Utils::Util::is_support_type(key_field->type())) {
+      std::ostringstream err;
+      err << key_field->field_name << " type not allowed";
+      my_error(ER_SECONDARY_ENGINE_LOAD, MYF(0), err.str().c_str());
+      return HA_ERR_GENERIC;
+    }
+  }
+```
+In 3rd step, it constructs the Primary key, which used as a Key for ART index. Before this, to check the loading table has a primary key or not. The rapid need a primary key built.
+
+To check primary key missing or not, and the primary key MUST be NOT `secondary exclusive`.
+```
+  context.m_extra_info.m_keynr = 0;
+  auto key = (table_arg.key_info + 0);
+  for (uint keyid =0; keyid < key->user_defined_key_parts; keyid++) {
+    if (key->key_part[keyid].field->is_flag_set(NOT_SECONDARY_FLAG)) {
+      my_error(ER_RAPID_DA_PRIMARY_KEY_CAN_NOT_HAVE_NOT_SECONDARY_FLAG, MYF(0),
+               table_arg.s->db.str, table_arg.s->table_name.str);
+      return HA_ERR_GENERIC;
+    }
+  }
+```
+
+At final step, do innodb table scan to get every rows, and write it into the corresponding Cus.
+
+```
+  while ((tmp = table_arg.file->ha_rnd_next(table_arg.record[0])) != HA_ERR_END_OF_FILE) {
+   /*** ha_rnd_next can return RECORD_DELETED for MyISAM when one thread is reading and another deleting
+    without locks. Now, do full scan, but multi-thread scan will impl in future. */
+    if (tmp == HA_ERR_KEY_NOT_FOUND) break;
+
+    auto offset {0};
+    memset(context.m_extra_info.m_key_buff.get(), 0x0, key->key_length);
+    for (uint key_partid = 0; key_partid < key->user_defined_key_parts; key_partid++) {
+      memcpy(context.m_extra_info.m_key_buff.get() + offset,
+             key->key_part[key_partid].field->field_ptr(),
+             key->key_part[key_partid].store_length);
+      offset += key->key_part[key_partid].store_length;
+    }
+    context.m_extra_info.m_key_len = offset;
+
+    uint32 field_count = table_arg.s->fields;
+    Field *field_ptr = nullptr;
+    uint32 primary_key_idx [[maybe_unused]] = field_count;
+
+    context.m_trx = thd_to_trx(m_rpd_thd);
+    field_ptr = *(table_arg.field + field_count); //ghost field.
+    if (field_ptr && field_ptr->type() == MYSQL_TYPE_DB_TRX_ID) {
+      context.m_extra_info.m_trxid = field_ptr->val_int();
+    }
+
+    if (context.m_trx->state == TRX_STATE_NOT_STARTED) {
+      assert (false);
+    }
+    //will used rowid as rapid pk.
+    //if (imcs_instance->write_direct(&context, field_ptr)) {
+    if (imcs_reader->write(&context, const_cast<TABLE*>(&table_arg)->record[0])) {
+      table_arg.file->ha_rnd_end();
+      imcs_instance->delete_all_direct(&context);
+      my_error(ER_SECONDARY_ENGINE_LOAD, MYF(0), table_arg.s->db.str,
+               table_arg.s->table_name.str);
+      return HA_ERR_GENERIC;
+    }
+    ha_statistic_increment(&System_status_var::ha_read_rnd_count);
+    m_rpd_thd->inc_sent_row_count(1);
+    if (tmp == HA_ERR_RECORD_DELETED && !thd->killed) continue;
+  }
+```
 
 # Run MTRs
 MySQL test cases are used to make sure 
