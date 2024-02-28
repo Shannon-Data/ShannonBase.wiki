@@ -561,7 +561,7 @@ constexpr uint8 SHANNON_ROW_TOTAL_LEN =
     ALIGN_WORD(SHANNON_ROW_TOTAL_LEN_UNALIGN, 8);
 ```
 
-- class Imcs
+- Imcs
 
 Singleton pattern, Only ONE instance in rapid engin. It used to represent an in-memory store instance. we can use it to perform full table scan or index table scan to getting the data from it. It has several CUs, A Cu means a `field` of loaded table. Some Chunks consist A Cu. 
 
@@ -631,7 +631,7 @@ std::unordered_map<std::string, std::unique_ptr<Cu>>
 ```
 The key is constructed by "db_name" and "table_name".  When writting a row into rapid, every field are writting its own data indepently.
 
-- CU
+- Cu
 
 Column Unit, it represent a field of a loaded table. All data of a field is stored into its CU.
 ```
@@ -717,6 +717,7 @@ class Cu : public MemoryObject {
 ```
 
 - Chunk
+
 The basic unit to store the data.
 
 ```
@@ -804,6 +805,77 @@ class Chunk : public MemoryObject {
   // maigic num of chunk.
   uint m_magic = SHANNON_MAGIC_CHUNK;
 };
+```
+
+In its constructor function, to allocate memory and set some pointers.
+
+```
+Chunk::Chunk(Field *field) {
+  ut_ad(field);
+  ut_ad(ShannonBase::SHANNON_CHUNK_SIZE < rapid_memory_size);
+  m_inited = handler::NONE;
+
+  m_header = std::make_unique<Chunk_header> ();
+  if (!m_header.get()) {
+    assert(false);
+    return ;
+  }
+
+  /**m_data_base，here, we use the same psi key with buffer pool which used in
+   * innodb page allocation. Here, we use ut::xxx to manage memory allocation
+   * and free as innobase doese. In SQL lay, we will use MEM_ROOT to manage the
+   * memory management. In IMCS, all modules use ut:: to manage memory operations,
+   * it's an effiecient memory utils. it has been initialized in
+   * ha_innodb.cc: ut_new_boot(); */
+  if (likely(rapid_allocated_mem_size + ShannonBase::SHANNON_CHUNK_SIZE <=
+      rapid_memory_size)) {
+    m_data_base = static_cast<uchar *>(ut::aligned_alloc(ShannonBase::SHANNON_CHUNK_SIZE,
+        ALIGN_WORD(ShannonBase::SHANNON_CHUNK_SIZE, SHANNON_ROW_TOTAL_LEN)));
+
+    if (unlikely(!m_data_base)) {
+      my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Chunk allocation failed");
+      return;
+    }
+    m_data = m_data_base;
+    m_data_cursor = m_data_base;
+    m_data_end =
+        m_data_base + static_cast<ptrdiff_t>(ShannonBase::SHANNON_CHUNK_SIZE);
+    rapid_allocated_mem_size += ShannonBase::SHANNON_CHUNK_SIZE;
+
+    m_header->m_avg = 0;
+    m_header->m_sum = 0;
+    m_header->m_rows = 0;
+
+    m_header->m_max = std::numeric_limits<long long>::lowest();
+    m_header->m_min = std::numeric_limits<long long>::max();
+    m_header->m_median = std::numeric_limits<long long>::lowest();
+    m_header->m_middle = std::numeric_limits<long long>::lowest();
+
+    m_header->m_field_no = field->field_index();
+    m_header->m_chunk_type = field->type();
+    m_header->m_null = field->is_nullable();
+    switch (m_header->m_chunk_type) {
+      case MYSQL_TYPE_VARCHAR:
+      case MYSQL_TYPE_BIT:
+      case MYSQL_TYPE_JSON:
+      case MYSQL_TYPE_TINY_BLOB:
+      case MYSQL_TYPE_BLOB:
+      case MYSQL_TYPE_MEDIUM_BLOB:
+      case MYSQL_TYPE_VAR_STRING:
+      case MYSQL_TYPE_STRING:
+      case MYSQL_TYPE_GEOMETRY:
+        m_header->m_varlen = true;
+        break;
+      default:
+        m_header->m_varlen = false;
+        break;
+    }
+  } else {
+    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0),
+             "Rapid allocated memory exceeds over the maximum");
+    return;
+  }
+}
 ```
 
 #### 2.3.3 ART index
