@@ -537,11 +537,274 @@ When a new data in, it stores it in order. Insert sort can be used to make it or
 But it data is in compressed format, at this situation, we need a new algorithm to find the data in compresssed data.
 
 Now, we go to deeper. Giving out the more specific details of the data. Here, we notice that every data we write into CU should a tansaction id attached to it to mark which transaction it belongs.
-![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/8bb90916-f6a6-4cae-bc5b-83a8657fc33c)
+![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/578dc161-60b6-448f-8182-bbacd6522ab2)
 
 All the variable length data, such as text, string, etc. are encoded into a double tyep in its local dictionary. Each one has a `double` typed id when it loaded into rapid.
 
+The length of a record in rapid is aligned to 32.
+```
+constexpr uint8 SHANNON_INFO_BYTE_OFFSET = 0;
+constexpr uint8 SHANNON_INFO_BYTE_LEN = 1;
+constexpr uint8 SHANNON_TRX_ID_BYTE_OFFSET = 1;
+constexpr uint8 SHANNON_TRX_ID_BYTE_LEN = 8;
+constexpr uint8 SHANNON_ROW_ID_BYTE_OFFSET = 9;
+constexpr uint8 SHANNON_ROWID_BYTE_LEN = 8;
+constexpr uint8 SHANNON_SUMPTR_BYTE_OFFSET = 17;
+constexpr uint8 SHANNON_SUMPTR_BYTE_LEN = 4;
+constexpr uint8 SHANNON_DATA_BYTE_OFFSET = 21;
+constexpr uint8 SHANNON_DATA_BYTE_LEN = 8;
+constexpr uint8 SHANNON_ROW_TOTAL_LEN_UNALIGN =
+    SHANNON_INFO_BYTE_LEN + SHANNON_TRX_ID_BYTE_LEN + SHANNON_ROWID_BYTE_LEN +
+    SHANNON_SUMPTR_BYTE_LEN + SHANNON_DATA_BYTE_LEN;
 
+constexpr uint8 SHANNON_ROW_TOTAL_LEN =
+    ALIGN_WORD(SHANNON_ROW_TOTAL_LEN_UNALIGN, 8);
+```
+
+- class Imcs
+
+Singleton pattern, Only ONE instance in rapid engin. It used to represent an in-memory store instance. we can use it to perform full table scan or index table scan to getting the data from it. It has several CUs, A Cu means a `field` of loaded table. Some Chunks consist A Cu. 
+
+```
+class Imcs : public MemoryObject {
+ public:
+  using Cu_map_t = std::unordered_map<std::string, std::unique_ptr<Cu>>;
+  using Imcu_map_t = std::multimap<std::string, std::unique_ptr<Imcu>>;
+  inline static Imcs *get_instance() {
+    std::call_once(one, [&] { m_instance = new Imcs(); });
+    return m_instance;
+  }
+  // initialize the imcs.
+  uint initialize();
+  // deinitialize the imcs.
+  uint deinitialize();
+  // gets initialized flag.
+  inline bool initialized() {
+    return (m_inited == handler::NONE) ? false : true;
+  }
+  // scan oper initialization.
+  uint rnd_init(bool scan);
+  // end of scanning
+  uint rnd_end();
+  // writes a row of a column in.
+  uint write_direct(ShannonBase::RapidContext *context, Field *fields);
+  // reads the data by a rowid into a field.
+  uint read_direct(ShannonBase::RapidContext *context, Field *field);
+  // reads the data by a rowid into buffer.
+  uint read_direct(ShannonBase::RapidContext *context, uchar *buffer);
+  uint read_batch_direct(ShannonBase::RapidContext *context, uchar *buffer);
+  // deletes the data by a rowid
+  uint delete_direct(ShannonBase::RapidContext *context, Field *field);
+  // deletes all the data.
+  uint delete_all_direct(ShannonBase::RapidContext *context);
+  Cu *get_cu(std::string &key);
+  void add_cu(std::string key, std::unique_ptr<Cu> &cu);
+  ha_rows get_rows(TABLE *source_table);
+
+ private:
+  // make ctor and dctor private.
+  Imcs();
+  virtual ~Imcs();
+
+  Imcs(Imcs &&) = delete;
+  Imcs(Imcs &) = delete;
+  Imcs &operator=(const Imcs &) = delete;
+  Imcs &operator=(const Imcs &&) = delete;
+
+ private:
+  // imcs instance
+  static Imcs *m_instance;
+  // initialization flag, only once.
+  static std::once_flag one;
+  // cus in this imcs. <db+table+col, cu*>
+  Cu_map_t m_cus;
+  // imcu in this imcs. <db name + table name, imcu*>
+  Imcu_map_t m_imcus;
+  // used to keep all allocated imcus. key string: db_name + table_name.
+  // initialization flag.
+  std::atomic<uint8> m_inited{handler::NONE};
+};
+```
+The class member `m_imcus` is a map, defined as following:  
+```
+std::unordered_map<std::string, std::unique_ptr<Cu>>
+```
+The key is constructed by "db_name" and "table_name".  When writting a row into rapid, every field are writting its own data indepently.
+
+- CU
+
+Column Unit, it represent a field of a loaded table. All data of a field is stored into its CU.
+```
+class Cu : public MemoryObject {
+ public:
+  using Cu_header = struct alignas(CACHE_LINE_SIZE) Cu_header_t {
+   public:
+    // whether the is not null or not.
+    bool m_nullable{false};
+    // encoding type. pls ref to:
+    // https://dev.mysql.com/doc/heatwave/en/mys-hw-varlen-encoding.html
+    // https://dev.mysql.com/doc/heatwave/en/mys-hw-dictionary-encoding.html
+    Compress::Encoding_type m_encoding_type{Compress::Encoding_type::NONE};
+    // the index of field.
+    uint16 m_field_no{0};
+    // field type of this cu.
+    enum_field_types m_cu_type{MYSQL_TYPE_TINY};
+    // local dictionary.
+    std::unique_ptr<Compress::Dictionary> m_local_dict;
+    // statistics info.
+    std::atomic<double> m_max{0}, m_min{0}, m_middle{0}, m_median{0}, m_avg{0},
+        m_sum{0};
+    std::atomic<uint64> m_rows{0};
+  };
+
+  explicit Cu(Field *field);
+  virtual ~Cu();
+  Cu(Cu &&) = delete;
+  Cu &operator=(Cu &&) = delete;
+
+  // initialization. these're for internal.
+  uint rnd_init(bool scan);
+  // End of Rnd scan
+  uint rnd_end();
+  // writes the data into this chunk. length unspecify means calc by chunk.
+  uchar *write_data_direct(ShannonBase::RapidContext *context, uchar *data,
+                           uint length = 0);
+  // reads the data by from address.
+  uchar *read_data_direct(ShannonBase::RapidContext *context, uchar *buffer);
+  // reads the data by rowid to buffer.
+  uchar *read_data_direct(ShannonBase::RapidContext *context, uchar *rowid,
+                          uchar *buffer);
+  // deletes the data by rowid
+  uchar *delete_data_direct(ShannonBase::RapidContext *context, uchar *rowid);
+  // deletes all
+  uchar *delete_all_direct();
+  // updates the data with rowid with the new data.
+  uchar *update_data_direct(ShannonBase::RapidContext *context, uchar *rowid,
+                            uchar *data, uint length = 0);
+  // flush the data to disk. by now, we cannot impl this part.
+  uint flush_direct(ShannonBase::RapidContext *context, uchar *from = nullptr,
+                    uchar *to = nullptr);
+  inline Compress::Dictionary *local_dictionary() const {
+    return m_header->m_local_dict.get();
+  }
+  Cu_header *get_header() { return m_header.get(); }
+  // gets the base address of chunks.
+  uchar *get_base();
+  void add_chunk(std::unique_ptr<Chunk> &chunk);
+  inline Chunk *get_chunk(uint chunkid) {
+    return (chunkid < m_chunks.size()) ? m_chunks[chunkid].get() : nullptr;
+  }
+  inline Chunk *get_first_chunk() { return get_chunk(0); }
+  inline Chunk *get_last_chunk() { return get_chunk(m_chunks.size() - 1); }
+  inline size_t get_chunk_nums() { return m_chunks.size(); }
+
+  uchar *seek(size_t offset);
+  inline Index *get_index() { return m_index.get(); }
+
+ private:
+  uint m_magic{SHANNON_MAGIC_CU};
+  // proctect header.
+  std::mutex m_header_mutex;
+  // header info of this Cu.
+  std::unique_ptr<Cu_header> m_header{nullptr};
+  // chunks in this cu.
+  std::vector<std::unique_ptr<Chunk>> m_chunks;
+  // current chunk read.
+  std::atomic<uint32> m_current_chunk_id{0};
+  // index of Cu
+  std::unique_ptr<Index> m_index{nullptr};
+};
+```
+
+- Chunk
+The basic unit to store the data.
+
+```
+class Chunk : public MemoryObject {
+ public:
+  using Chunk_header = struct alignas(CACHE_LINE_SIZE) Chunk_header_t {
+   public:
+    // is null or not.
+    bool m_null{false};
+    // whether it is var type or not
+    bool m_varlen{false};
+    // data type in mysql.
+    enum_field_types m_chunk_type{MYSQL_TYPE_TINY};
+    // field no.
+    uint16 m_field_no{0};
+    // pointer to the next or prev.
+    Chunk *m_next_chunk{nullptr}, *m_prev_chunk{nullptr};
+    // statistics data.
+    std::atomic<double> m_max{0}, m_min{0}, m_median{0}, m_middle{0}, m_avg{0},
+        m_sum{0};
+    std::atomic<uint64> m_rows{0};
+  };
+  explicit Chunk(Field *field);
+  virtual ~Chunk();
+  Chunk(Chunk &&) = delete;
+  Chunk &operator=(Chunk &&) = delete;
+
+  Chunk_header *get_header() {
+    std::scoped_lock lk(m_header_mutex);
+    return m_header.get();
+  }
+  // initial the read opers.
+  uint rnd_init(bool scan);
+  // End of Rnd scan.
+  uint rnd_end();
+  // writes the data into this chunk. length unspecify means calc by chunk.
+  uchar *write_data_direct(ShannonBase::RapidContext *context, uchar *data,
+                           uint length = 0);
+  // reads the data by from address .
+  uchar *read_data_direct(ShannonBase::RapidContext *context, uchar *buffer);
+  // reads the data by rowid.
+  uchar *read_data_direct(ShannonBase::RapidContext *context, uchar *rowid,
+                          uchar *buffer);
+  // deletes the data by rowid.
+  uchar *delete_data_direct(ShannonBase::RapidContext *context, uchar *rowid);
+  // deletes all.
+  uchar *delete_all_direct();
+  // updates the data.
+  uchar *update_date_direct(ShannonBase::RapidContext *context, uchar *rowid,
+                            uchar *data, uint length = 0);
+  // flush the data to disk. by now, we cannot impl this part.
+  uint flush_direct(RapidContext *context, uchar *from = nullptr,
+                    uchar *to = nullptr);
+  // the start loc of chunk. where the data wrtes from.
+  inline uchar *get_base() const { return m_data_base; }
+  // the end loc of chunk. is base + chunk_size
+  inline uchar *get_end() const { return m_data_end; }
+  // gets the max valid loc of current the data has written to.
+  inline uchar *get_data() const { return m_data; }
+  bool is_full() { return (m_data == m_data_end) ? true : false; }
+  ha_rows records_in_range(ShannonBase::RapidContext *context, double &min_key,
+                           double &max_key);
+
+  uchar *where(uint offset);
+  uchar *seek(uint offset);
+
+ private:
+  std::mutex m_header_mutex;
+  std::unique_ptr<Chunk_header> m_header{nullptr};
+  // started or not
+  std::atomic<uint8> m_inited;
+  std::mutex m_data_mutex;
+  /** the base pointer of chunk, and the current pos of data. whether data
+   * should be in order or not */
+  uchar *m_data_base{nullptr};
+  // current pointer, where the data is. use write.
+  std::atomic<uchar *> m_data{nullptr};
+  // pointer of cursor, which used for reading.
+  std::atomic<uchar *> m_data_cursor{nullptr};
+  // end address of memory, to determine whether the memory is full or not.
+  uchar *m_data_end{nullptr};
+  // the check sum of this chunk. it used to do check when the data flush to
+  // disk.
+  uint m_check_sum{0};
+  // maigic num of chunk.
+  uint m_magic = SHANNON_MAGIC_CHUNK;
+};
+```
 
 #### 2.3.3 ART index
 
