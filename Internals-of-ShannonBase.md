@@ -165,6 +165,7 @@ After that, MySQL will fill all the allocated `Fields` information by `fill_colu
   }
 ```
 
+By now, all the tables should have an extra invisible column, `Field_sys_trx_id`.
 
 # Run MTRs
 MySQL test cases are used to make sure 
