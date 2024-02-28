@@ -1,6 +1,6 @@
 # Overview
 # Architecture
-## Overview
+## Before the start
 Shannonbase is an AI/ML empowered open source MySQL HTAP Database. which utilize AI/ML to enhance the AI/ML ability of Shannonbase.
 
 With these employed features, shannonbase will has autonomous tuning, workloads predicting, auto index choice, index recommendation, selectivity estimation, etc. (ref: a phd dissertation from UC berkeley by [Zongheng Yang](https://www2.eecs.berkeley.edu/Pubs/TechRpts/2022/EECS-2022-194.pdf) and [MySQL heatwave](https://www.oracle.com/a/ocom/docs/mysql-database-service-with-heatwave.pdf).
@@ -25,10 +25,52 @@ This sentence functions as the basic rule and guideline for us when implementati
 
 The main design goals of ShannonBase will include:
 
-Large Scale.
-Real Time.
-Highly Fresh Data Changes.
-Strong Data Consistency.
-Query Performance Capability.
-Single System Interface.
-Workload Isolation.
+- Large Scale.
+- Real Time.
+- Highly Fresh Data Changes.
+- Strong Data Consistency.
+- Query Performance Capability.
+- Single System Interface.
+- Workload Isolation.
+
+## Overview of ShannonBase Rapid
+ShannonBase is an integrated HTAP database that adopts hybrid row-column store and in-memory computing. It is fully compatible with MySQL version 8.1.
+
+The architecture overview of ShannonBase
+![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/8a3c05d0-6231-4c03-b5d5-2405a076e03d)
+
+In MySQL 8.0, it provides the secondary engine which can intelligently route the TP workloads to the primary engine(InnonDB) and routes the AP workloads to secondary engine(Rapid), all these operations are based on the workload type.
+![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/a4d8aa90-dbda-4180-bfb2-9129b68cbd96)
+
+##  Query Engine
+After all new SQL syntaxes are enabled, the server will understand all the SQL statements. When the server receives an SQL statement, the SQL string will create some SQL classes, such as PT_create_table_stmt after lexical processing and grammatical processing. We will not discuss how distributed query plans in MPP are generated in this document. Instead, we focus on ONE NODE and try to explain what happens in ONE node when processing an SQL statement.
+
+In MySQL 8.0, when the cost of a query plan on the primary engine is greater than the threshold defined by the new system variable (secondary_engine_cost_threshold), the query optimization engine will offload this workload to the secondary engine, ensuring optimal processing efficiency.
+
+At the last phase of query optimization, The query engine will add optimize_secondary_engine to determine to which engine will the workload route for execution by performing the following three steps:
+
+Use the original processing way: unit->optimize().
+
+Estimate the cost spent by each engine to process the query: current_query_cost and accumulate_current_query_cost.
+
+If current_query_cost is greater than secondary_engine_cost_threshold, forward the workload to optimize_secondary_engine.
+```
+if (current_query_cost < variables.secondary_engine_cost_threshold) 
+    return false; 
+optimize_secondary_engine;
+```
+In future, after ShannonBase achieves MPP, the way that ShannonBase processes SQL statements will be different from centralized systems. A distributed query plan will be generated after query optimization is completed.
+
+## Execution Engine
+As for the execution engine, a vectorized execution engine will be incorporated in ShannonBase. Shannonbase will support parallel query and vectorized execution. A column-based AP system is native to implement a vectorized execution engine. The vectorized engine seems as a standard feature to improve the performance of AP workloads. RDBMS systems such as [ClickHouse](https://www.cockroachlabs.com/blog/how-we-built-a-vectorized-execution-engine/) also use vectorized execution engines.
+
+Two ways are available to achieve vectorized execution as following:
+
+Use SIMD (single instruction, multiple data) to re-write execution plans.
+Multiple tuples will be fetched in an iteration, rather than a-tuple-an-iteration.
+Use GCC to generate vectorized code.
+Some aggregation functions such as count(), sum(), and avg() can be executed in parallel mode. After a query plan is dispatched on a data node through the management node, the execution engine executes this query plan in parallel and the job is divided into sub-jobs and simultaneously executed through threads. The framework of parallel execution is discussed in issue #xxxx. You can refere to MySQL NDB cluster.
+
+MySQL Cluster has a unique parallel query engine. It gives a consistent consolidated transactional view of the entire distributed partitioned dataset. This makes designing and programming scaleable distributed applications straightforward and extremely simple. The developer can completely focus on the application logic and doesn’t need to think about data distribution.
+
+## Rapid, A In-Memory Column Store Secondary Engine
