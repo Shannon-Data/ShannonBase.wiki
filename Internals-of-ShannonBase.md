@@ -297,8 +297,221 @@ void row_sel_field_store_in_mysql_format_func(
 
 ***THE GHOST COLUMN IS INVISIBLE TO USER, THEREFORE, IT DONT ENABLE IN SQL LAYER***
 
-### 1.6 Miscelleous
-It only USE in InnoDB, not in MyISAM.
+### 1.6 miscellaneous
+It only USE in **InnoDB**, not in MyISAM.
+
+## 2 ShannonBase In-memory Column Store -Rapid
+### 2.1 Overview
+Taking Oracle IM column store as an example, here, we will to imll our IM column store as Oracle does.
+
+[Oracle IM](https://docs.oracle.com/en/database/oracle/oracle-database/12.2/inmem/release-changes.html#GUID-4D008B24-963D-49D9-B7B8-FCC94D0112D0)
+
+In order to provide HTAP services, just like MySQL Heatwave, An in memory column store should be incoperated into, which is used to handle the analytical workloads. Any AP workloads will be offloaded to Rapid Engine(In memory column store).
+
+The architecture of MySQL Heatwave is listed below. (copyright belongs to MySQL)
+
+![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/f128b5ca-6ac0-45e2-ba11-95166ab225dd)
+![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/cb6c28fd-fea5-4a29-94bb-c9c54fd4c7d9)
+
+### 2.2 Secondary engine
+#### 2.2.1 SQL syntaxes
+Firstly, the SQL syntaxes must be defined. All these syntaxes are the basis of all future works. This chapter introduces syntaxes of the following operations:
+
+Create a table with secondary_engine=rapid.
+
+Load data.
+
+Process a query.
+
+Monitor the system status.
+
+To determine which SQL syntaxes to define, we must first figure out why we want to use ShannonBase: Firstly, we want users can port their workloads seamlessly from MySQL Heatwave to ShannonBase. Therefore, we try to adopt all SQL syntax that MySQL Heatwave uses (which is also used in MySQL version 8.1).
+
+In addition, relevant changes will be implemented in the MySQL server layer. Following are examples showing some SQL syntaxes supported by ShannonBase.
+
+Certain SQL grammars must be added in sql/sql_yacc.yy. The following uses the SELECT statement as an example:
+
+```
+select_stmt:
+          query_expression
+          {
+            $$ = NEW_PTN PT_select_stmt($1);
+          }
+        | query_expression locking_clause_list
+          {
+            $$ = NEW_PTN PT_select_stmt(NEW_PTN PT_locking($1, $2),
+                                        nullptr, true);
+          }
+        | query_expression_parens
+          {
+            $$ = NEW_PTN PT_select_stmt($1);
+          }
+        | select_stmt_with_into
+        ;
+```
+After SQL syntaxes are added, new SQL items are created in yacc. These items will be processed in the MySQL server layer during query optimization.
+
+Create a table with secondary_engine=rapid:
+```
+CREATETABLE orders (id INT)SECONDARY_ENGINE= rapid;
+ALTERTABLE orders SECONDARY_ENGINE= rapid;
+```
+Compared with the syntax for creating tables used in StoneDB V1.0, StoneDB V2.0 will support a new keyword SECONDARY_ENGINE that is adopted in MySQL 8.0.
+Original CREATE statement syntax used in MySQL:
+```
+create_table_stmt:
+          CREATE opt_temporary TABLE_SYM opt_if_not_exists table_ident
+          '(' table_element_list ')' opt_create_table_options_etc
+          {
+            $$= NEW_PTN PT_create_table_stmt(YYMEM_ROOT, $2, $4, $5,
+                                             $7,
+                                             $9.opt_create_table_options,
+                                             $9.opt_partitioning,
+                                             $9.on_duplicate,
+                                             $9.opt_query_expression);
+          }
+
+opt_create_table_options_etc:
+          create_table_options
+          opt_create_partitioning_etc
+          {
+            $$= $2;
+            $$.opt_create_table_options= $1;
+          }
+        | opt_create_partitioning_etc
+        ;
+
+create_table_option:
+          ENGINE_SYM opt_equal ident_or_text
+          {
+            $$= NEW_PTN PT_create_table_engine_option(to_lex_cstring($3));
+          }
+        | **SECONDARY_ENGINE_SYM** opt_equal NULL_SYM
+          {
+            $$= NEW_PTN PT_create_table_secondary_engine_option();
+          }
+        | SECONDARY_ENGINE_SYM opt_equal ident_or_text
+          {
+            $$= NEW_PTN PT_create_table_secondary_engine_option(to_lex_cstring($3));
+          }
+```
+From the definition above, SECONDARY_ENGINE_SYM is already defined in create_table_option and also should be in class PT_create_table_stmt. For more information about how SQL syntax support will be designed.
+
+#### 2.2.2 Load Data/Unload Data
+This is a part, which is mainly focusing on how to load data from innodb into in-memory column store. This issue will give all the information about this part.
+
+When the table with secondary engine created. the next step will be loaded data into the secondary engine. After the all the data we need have been loaded, we can do query processing. The load operation perform via using alter table statement with SECONDARY_LOAD option.
+```
+ALTER TABLE tb_name SECONDARY_LOAD.
+```
+```
+/**
+  Represents ALTER TABLE SECONDARY_LOAD/SECONDARY_UNLOAD statements.
+*/
+class Sql_cmd_secondary_load_unload final : public Sql_cmd_common_alter_table {
+};
+
+/**
+ * Loads a table from its primary engine into its secondary engine.
+ *
+ * This call assumes that MDL_SHARED_NO_WRITE/SECLOAD_SCAN_START_MDL lock
+ * on the table have been acquired by caller. During its execution it may
+ * downgrade this lock to MDL_SHARED_UPGRADEABLE/SECLOAD_PAR_SCAN_MDL.
+ *
+ * @param thd              Thread handler.
+ * @param table            Table in primary storage engine.
+ *
+ * @return True if error, false otherwise.
+ */
+static bool secondary_engine_load_table(THD *thd, const TABLE &table) {
+};
+
+class ha_tianmu_secondary : public handler {
+ public:
+  ha_tianmu_secondary(handlerton *hton, TABLE_SHARE *table_share);
+
+ private:
+  int create(const char *, TABLE *, HA_CREATE_INFO *, dd::Table *) override;
+
+  int open(const char *name, int mode, unsigned int test_if_locked,
+           const dd::Table *table_def) override;
+
+  int close() override { return 0; }
+
+  int rnd_init(bool) override { return 0; }
+
+  int rnd_next(unsigned char *) override { return HA_ERR_END_OF_FILE; }
+
+  int rnd_pos(unsigned char *, unsigned char *) override {
+    return HA_ERR_WRONG_COMMAND;
+  }
+
+  int info(unsigned int) override;
+
+  ha_rows records_in_range(unsigned int index, key_range *min_key,
+                           key_range *max_key) override;
+
+  void position(const unsigned char *) override {}
+
+  unsigned long index_flags(unsigned int, unsigned int, bool) const override;
+
+  THR_LOCK_DATA **store_lock(THD *thd, THR_LOCK_DATA **to,
+                             thr_lock_type lock_type) override;
+
+  Table_flags table_flags() const override;
+
+  const char *table_type() const override { return "TIANMU_RAPID"; }
+
+  int load_table(const TABLE &table) override;
+
+  int unload_table(const char *db_name, const char *table_name,
+                   bool error_if_not_loaded) override;
+
+  THR_LOCK_DATA m_lock;
+};
+```
+In `sql_table.cc`, the function `Sql_cmd_secondary_load_unload::mysql_secondary_load_or_unload` used to load/unload the data to/from secondary.
+When the operations are done, the meta information of loaded table is stored into `performance_schema.rpd_xxx`. These tables are used to monitor the status of that secondary engine.
+```
+static bool secondary_engine_load_table(THD *thd, const TABLE &table) {
+  ...
+  // Load table from primary into secondary engine and add to change
+  // propagation if that is enabled.
+  if (handler->ha_load_table(table)){
+    my_error(ER_SECONDARY_ENGINE, MYF(0),
+             "secondary storage engine load table failed");
+    return true;
+  }
+
+  // add the mete info into 'rpd_column_id' and 'rpd_columns tables', etc.
+  // to check whether it has been loaded or not. here, we dont use field_ptr != nullptr
+  // because the ghost column.
+  uint32 field_count = table.s->fields;
+  Field *field_ptr = nullptr;
+  for (uint32 index = 0; index < field_count; index++) {
+    field_ptr = *(table.field + index);
+    // Skip columns marked as NOT SECONDARY.
+    if ((field_ptr)->is_flag_set(NOT_SECONDARY_FLAG)) continue;
+
+    ShannonBase::rpd_columns_info row_rpd_columns;
+    strncpy(row_rpd_columns.schema_name, table.s->db.str, table.s->db.length);
+    row_rpd_columns.table_id = static_cast<uint>(table.s->table_map_id.id());
+    row_rpd_columns.column_id = field_ptr->field_index();
+    strncpy(row_rpd_columns.column_name, field_ptr->field_name,
+            strlen(field_ptr->field_name));
+    strncpy(row_rpd_columns.table_name, table.s->table_name.str,
+            strlen(table.s->table_name.str));
+    std::string key_name (table.s->db.str);
+    key_name += table.s->table_name.str;
+    key_name += field_ptr->field_name;
+    ShannonBase::Compress::Dictionary* dict =
+      ShannonBase::Imcs::Imcs::get_instance()->get_cu(key_name)->get_header()->m_local_dict.get();
+    if (dict)
+      row_rpd_columns.data_dict_bytes = dict->content_size();
+    row_rpd_columns.data_placement_index = 0;
+  ...
+```
+
 
 # Run MTRs
 MySQL test cases are used to make sure 
