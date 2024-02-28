@@ -238,6 +238,24 @@ By now, all the tables should have an extra invisible column, `Field_sys_trx_id`
 The template is used in fast retrieval of just those column values MySQL needs in its processing. It used by `m_prebuilt` when we start to scan data in
 innodb.
 
+```
+void ha_innobase::build_template(bool whole_row) {
+  ...
+  /**there're two places using this template for accelerating, one: select, another place is for DML
+  in 'row_mysql_convert_row_to_innobase', it uses for build up innobase row format by using template.
+  This field is need in any queries, so that we dont use 'build_template_needs_field()' to check it.
+  only one we should know that the difference between index (secondary index)and primary key(cluster
+  index). append the ghost field template at the end.
+  */
+  Field* db_trx_id_field = table->field[n_fields];
+  if (db_trx_id_field) {
+    assert(db_trx_id_field->type() == MYSQL_TYPE_DB_TRX_ID);
+    mysql_row_templ_t *templ [[maybe_unused]] = build_template_field(
+      m_prebuilt, clust_index, index, table, db_trx_id_field, 1, 0);
+  }
+  ...
+```
+
 # Run MTRs
 MySQL test cases are used to make sure 
 ```
