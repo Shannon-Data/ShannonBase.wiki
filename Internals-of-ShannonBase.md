@@ -75,4 +75,8 @@ MySQL Cluster has a unique parallel query engine. It gives a consistent consolid
 
 ## Rapid, A In-Memory Column Store Secondary Engine
 
-## Run MTRs
+# Run MTRs
+MySQL test cases are used to make sure 
+```
+./mtr --suite=xxx--nowarnings --force --nocheck-testcases --retry=0 [--sanitize] --parallel=5
+```
