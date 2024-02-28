@@ -76,7 +76,7 @@ MySQL Cluster has a unique parallel query engine. It gives a consistent consolid
 ## Rapid, A In-Memory Column Store Secondary Engine
 
 # Internals
-## The `ghost column`
+## Getting TRX_ID from InnoDB
 
 In Shannonbase, we have introduced a hidden column, db_trx_id, designed to store the trxid from InnoDB records. When executing the secondary_load command in Shannonbase, a full table scan is performed on the specified loaded table, and all visible records in the table are loaded into the Shannonbase Rapid engine. Therefore, the trxid for each record is similarly loaded into the Shannonbase Rapid engine in columnar format. 
 The following picture illustrates the internal layout of a row in innodb engine.
@@ -87,6 +87,7 @@ When a row loaded into ShannonBase Rapid Engine, it's divided into parts, each f
 
 In order to identify the visibility of a columar, a `TRX_ID` was attached, which got from its row information. An invisible field, `Field_sys_trx_id`, employed into Shannonbase to store the `TRX_ID` when we do full table scan in `alter table xxx secondary_load` executing stage.
 
+### The ghost column, `Field_sys_trx_id`
 ```
 /**
  Field_sys_trx_id represented as an system column DB_TRX_ID  used for getting
