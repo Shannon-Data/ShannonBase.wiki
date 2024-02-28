@@ -957,8 +957,12 @@ And, we also support ICP in rapid engine.
 
 ```
 class ha_rapid : public handler {
-
+  ...
+}
 ```
+
+### 2.5 Load/Unload Table in Secondary Engine.
+
 # Run MTRs
 MySQL test cases are used to make sure 
 ```
