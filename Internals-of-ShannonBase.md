@@ -891,6 +891,50 @@ The baisc table operation of Rapid engine is full table scan.
 In ShannonBase Rapid, we support ICP due to the index eanbled in Rapid.
 
 ```
+handler::Table_flags ha_rapid::table_flags() const {
+  ulong flags = HA_READ_NEXT | HA_READ_PREV | HA_READ_ORDER | HA_READ_RANGE |
+                HA_KEYREAD_ONLY | HA_DO_INDEX_COND_PUSHDOWN;
+  return flags;
+}
+
+int ha_rapid::key_cmp(KEY_PART_INFO *key_part, const uchar *key, uint key_length) {
+  uint store_length;
+
+  for (const uchar *end = key + key_length; key < end;
+       key += store_length, key_part++) {
+    int cmp;
+    const int res = (key_part->key_part_flag & HA_REVERSE_SORT) ? -1 : 1;
+    store_length = key_part->store_length;
+    if (key_part->null_bit) {
+      /* This key part allows null values; NULL is lower than everything */
+      const bool field_is_null = key_part->field->is_null();
+      if (*key)  // If range key is null
+      {
+        /* the range is expecting a null value */
+        if (!field_is_null) return res;  // Found key is > range
+        /* null -- exact match, go to next key part */
+        continue;
+      } else if (field_is_null)
+        return -res;  // NULL is less than any value
+      key++;          // Skip null byte
+      store_length--;
+    }
+    if ((cmp = key_part->field->key_cmp(key, key_part->length)) < 0)
+      return -res;
+    if (cmp > 0) return res;
+  }
+  return 0;  // Keys are equal
+}
+
+int ha_rapid::compare_key_icp(const key_range *range) {
+  int cmp;
+  if (!range) return 0;  // no max range
+  cmp = key_cmp(range_key_part, range->key, range->length);
+  if (!cmp) cmp = get_key_comp_result();
+  if (get_range_scan_direction() == RANGE_SCAN_DESC) cmp = -cmp;
+  return cmp;
+}
+
 unsigned long ha_rapid::index_flags(unsigned int idx, unsigned int part,
                                    bool all_parts) const {
   //here, we support the same index flag as primary engine.
