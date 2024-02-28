@@ -886,6 +886,48 @@ Chunk::Chunk(Field *field) {
 
 #### 2.3.6 Index Condition pushdown to Rapid
 
+In ShannonBase Rapid, we support ICP due to the index eanbled in Rapid.
+
+```
+unsigned long ha_rapid::index_flags(unsigned int idx, unsigned int part,
+                                   bool all_parts) const {
+  //here, we support the same index flag as primary engine.
+  const handler *primary = ha_get_primary_handler();
+  const unsigned long primary_flags =
+      primary == nullptr ? 0 : primary->index_flags(idx, part, all_parts);
+
+  if(pushed_idx_cond) {}
+  // Inherit the following index flags from the primary handler, if they are
+  // set:
+  //
+  // HA_READ_RANGE - to signal that ranges can be read from the index, so that
+  // the optimizer can use the index to estimate the number of rows in a range.
+  //
+  // HA_KEY_SCAN_NOT_ROR - to signal if the index returns records in rowid
+  // order. Used to disable use of the index in the range optimizer if it is not
+  // in rowid order.
+
+  return ((HA_READ_NEXT | HA_READ_PREV | HA_READ_ORDER |
+           HA_KEYREAD_ONLY | HA_DO_INDEX_COND_PUSHDOWN |
+           HA_READ_RANGE | HA_KEY_SCAN_NOT_ROR) & primary_flags);
+}
+
+Item *ha_rapid::idx_cond_push(uint keyno, Item *idx_cond)
+{
+  DBUG_TRACE;
+  ut_ad(keyno != MAX_KEY);
+  ut_ad(idx_cond != nullptr);
+
+  pushed_idx_cond = idx_cond;
+  pushed_idx_cond_keyno = keyno;
+  in_range_check_pushed_down = true;
+
+  /* We will evaluate the condition entirely */
+  return nullptr;
+}
+```
+
+
 ### 2.4 Storage Interface Of Rapid
 Rapid Engine handler provides an interface to SQL layer. in this impl full table scan, `rnd_next` and index table scan, `index_read`, `index_next`. 
 And, we also support ICP in rapid engine.
