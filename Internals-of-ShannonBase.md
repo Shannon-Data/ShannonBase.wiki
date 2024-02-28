@@ -882,9 +882,102 @@ Chunk::Chunk(Field *field) {
 Adaptive Radix Tree from https://github.com/armon/libart is introuduced into Rpaid. For more information about ART pls refer to the corresponding papers or soemthing else.
 
 #### 2.3.4 Full Table Scan
-The baisc table operation of Rapid engine is full table scan. 
+The baisc table operation of Rapid engine is full table scan. we have implemented the full table scan.
+```
+class ha_rapid : public handler {
+  ...
+  int rnd_init(bool) override;
+  int rnd_next(unsigned char *) override;
+  int rnd_end() override;
+  ..
+```
+
+In order to support perform the table scan on every CUs. `ImcsReader` and `CuView` are employed into Rapid. 
+
+The CuView is a view of a Cu, it provides a index or full table scan operation to cruise over the Cu to check the data and return the satisfied data.
+Taking a sequential full table scan as an instance. It check very chunk to test the visibility condition met or not. if it met, then returned it.
+
+```
+int CuView::read(ShannonBaseContext *context, uchar *buffer, size_t length) {
+  DBUG_TRACE;
+  ut_a(context && buffer);
+  RapidContext *rpd_context = dynamic_cast<RapidContext *>(context);
+  if (!m_source_cu) return HA_ERR_END_OF_FILE;
+
+  // gets the chunks belongs to this cu.
+  auto chunk = m_source_cu->get_chunk(m_rnd_chunk_rid);
+  while (chunk) {
+    ptrdiff_t diff = m_rnd_rpos - chunk->get_data();
+    if (unlikely(diff >= 0)) {  // to the next
+      m_rnd_chunk_rid.fetch_add(1,
+          std::memory_order::memory_order_acq_rel);
+      chunk = m_source_cu->get_chunk(m_rnd_chunk_rid);
+      if (!chunk) return HA_ERR_END_OF_FILE;
+      m_rnd_rpos.store(chunk->get_base(), std::memory_order_acq_rel);
+      continue;
+    }
+
+    uint8 info =
+        *((uint8 *)(m_rnd_rpos + SHANNON_INFO_BYTE_OFFSET));  // info byte
+    uint64 trxid =
+        *((uint64 *)(m_rnd_rpos + SHANNON_TRX_ID_BYTE_OFFSET));  // trxid bytes
+    // visibility check at firt.
+    table_name_t name{const_cast<char *>(m_source_table->s->table_name.str)};
+    ReadView *read_view = trx_get_read_view(rpd_context->m_trx);
+    ut_ad(read_view);
+    if (!read_view->changes_visible(trxid, name) ||
+        (info & DATA_DELETE_FLAG_MASK)) {  // invisible and deleted
+      // TODO: travel the change link to get the visibile version data.
+      m_rnd_rpos.fetch_add(SHANNON_ROW_TOTAL_LEN,
+                           std::memory_order_acq_rel);  // to the next value.
+      diff = m_rnd_rpos - chunk->get_data();
+      if (diff >= 0) {
+        m_rnd_chunk_rid.fetch_add(1, std::memory_order::memory_order_seq_cst);
+        chunk = m_source_cu->get_chunk(m_rnd_chunk_rid);
+        if (!chunk) return HA_ERR_END_OF_FILE;
+        m_rnd_rpos.store(chunk->get_base(), std::memory_order_acq_rel);
+        continue;
+      }  // no data here to the next.
+    }
+
+    memcpy(buffer, m_rnd_rpos, SHANNON_ROW_TOTAL_LEN);
+    m_rnd_rpos.fetch_add(SHANNON_ROW_TOTAL_LEN,
+                         std::memory_order_acq_rel);  // go to the next.
+    return 0;
+  }
+  return HA_ERR_END_OF_FILE;
+}
+```
 
 #### 2.3.5 Index Table Scan
+
+As full table scan, rapid also support index table scan by impl the following interfances.
+
+```
+class ha_rapid : public handler {
+ public:
+  int index_init(uint keynr, bool sorted) override;
+
+  int index_end() override;
+
+  int index_read(uchar *buf, const uchar *key, uint key_len,
+                 ha_rkey_function find_flag) override;
+
+  int index_read_last(uchar *buf, const uchar *key, uint key_len) override;
+
+  int index_next(uchar *buf) override;
+
+  int index_next_same(uchar *buf, const uchar *key, uint keylen) override;
+
+  int index_prev(uchar *buf) override;
+
+  int index_first(uchar *buf) override;
+
+  int index_last(uchar *buf) override;
+
+```
+For the detail, please refer to the corresponding codes.
+
 
 #### 2.3.6 Index Condition pushdown to Rapid
 
