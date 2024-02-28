@@ -1,5 +1,5 @@
-# Overview
-# Architecture
+# 1 Overview
+# 2 Architecture
 ## Before the start
 Shannonbase is an AI/ML empowered open source MySQL HTAP Database. which utilize AI/ML to enhance the AI/ML ability of Shannonbase.
 
@@ -75,7 +75,7 @@ MySQL Cluster has a unique parallel query engine. It gives a consistent consolid
 
 ## Rapid, A In-Memory Column Store Secondary Engine
 
-# Internals
+# 3 Internals
 ## 1 Getting TRX_ID from InnoDB
 
 In Shannonbase, we have introduced a hidden column, db_trx_id, designed to store the trxid from InnoDB records. When executing the secondary_load command in Shannonbase, a full table scan is performed on the specified loaded table, and all visible records in the table are loaded into the Shannonbase Rapid engine. Therefore, the trxid for each record is similarly loaded into the Shannonbase Rapid engine in columnar format. 
@@ -1238,7 +1238,7 @@ In reading table stage, we get the string text by its id via location dictionary
 
 
 
-# Run MTRs
+# 4 Run MTRs
 MySQL test cases are used to make sure 
 ```
 ./mtr --suite=xxx--nowarnings --force --nocheck-testcases --retry=0 [--sanitize] --parallel=5
