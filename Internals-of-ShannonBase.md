@@ -165,6 +165,73 @@ After that, MySQL will fill all the allocated `Fields` information by `fill_colu
   }
 ```
 
+In `open_table_from_share`, also should add an extra space for that ghost column. And, the `field_ptr` also should be set at here.
+```
+int  open_table_from_share(THD *thd, TABLE_SHARE *share, const char *alias,
+                          uint db_stat, uint prgflag, uint ha_open_flags,
+                          TABLE *outparam, bool is_create_table,
+                          const dd::Table *table_def_param) {
+  ...
+  //Here we need an extra space to store 'ghost' column from table_share.
+  if (!(field_ptr = root->ArrayAlloc<Field *>(share->fields + 1 + 1)))
+    goto err; /* purecov: inspected */
+  ...
+```
+Another extra space need is row's `record[0]`, which used to store row data loaded from InnoDB. 
+```
+int  open_table_from_share(THD *thd, TABLE_SHARE *share, const char *alias,
+                          uint db_stat, uint prgflag, uint ha_open_flags,
+                          TABLE *outparam, bool is_create_table,
+                          const dd::Table *table_def_param) {
+  ...
+  //in find_record_length(), MAX_DB_TRX_ID_WIDTH is already added.
+  record = root->ArrayAlloc<uchar>(share->rec_buff_length * records +
+                                   share->null_bytes);
+  ...
+```
+```
+static bool find_record_length(const dd::Table &table, size_t min_length,
+                               TABLE_SHARE *share) {
+  ...
+    // Loop over columns, count nullable and bit fields and find record length.
+  for (const dd::Column *col_obj : table.columns()) {
+    // Skip hidden columns
+    if (col_obj->is_se_hidden()) continue;
+
+    // Check if the field may be NULL.
+    if (col_obj->is_nullable()) share->null_fields++;
+
+    // Check if this is a BIT field with leftover bits in the preamble, and
+    // adjust record length accordingly.
+    if (col_obj->type() == dd::enum_column_types::BIT) {
+      bool treat_bit_as_char;
+      if (col_obj->options().get("treat_bit_as_char", &treat_bit_as_char))
+        return true;
+
+      if (!treat_bit_as_char && (col_obj->char_length() & 7))
+        leftover_bits += col_obj->char_length() & 7;
+    }
+
+    // Increment record length.
+    share->reclength += column_pack_length(*col_obj);
+    share->fields++;
+  }
+
+  // Find preamble length and add it to the total record length.
+  share->null_bytes = (share->null_fields + leftover_bits + 7) / 8;
+  share->last_null_bit_pos = (share->null_fields + leftover_bits) & 7;
+  share->reclength += share->null_bytes;
+
+  // Hack to avoid bugs with small static rows in MySQL.
+  share->reclength = std::max<size_t>(min_length, share->reclength);
+  //Here, due to we need an extra space to store ghost column, db_trx_id length
+  //therefore, 'MAX_DB_TRX_ID_WIDTH' is added.
+  
+  share->reclength += calc_pack_length(MYSQL_TYPE_DB_TRX_ID, 0);
+  share->stored_rec_length = share->reclength;
+  ...
+```
+
 By now, all the tables should have an extra invisible column, `Field_sys_trx_id`.
 
 ### Building the template for InnoDB
