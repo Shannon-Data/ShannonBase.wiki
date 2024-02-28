@@ -1187,6 +1187,32 @@ At final step, do innodb table scan to get each of rows, and write it into the c
   }
 ```
 
+If `alter table xxx secondary_unload` executed, all the loaded data will be erased from rapid engine. 
+```
+int ha_rapid::unload_table(const char *db_name, const char *table_name,
+                          bool error_if_not_loaded) {
+  DBUG_TRACE;
+  if (error_if_not_loaded &&
+      shannon_loaded_tables->get(db_name, table_name) == nullptr) {
+    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0),
+             "Table is not loaded on a secondary engine");
+    return HA_ERR_GENERIC;
+  }
+  
+  ShannonBase::Imcs::Imcs* imcs_instance = ShannonBase::Imcs::Imcs::get_instance();
+  assert(imcs_instance);
+  RapidContext context;
+  context.m_current_db = std::string(db_name);
+  context.m_current_table = std::string(table_name);
+
+  if (auto ret = imcs_instance->delete_all_direct(&context)) {
+    return ret;
+  }
+  shannon_loaded_tables->erase(db_name, table_name);
+  return 0;
+}
+```
+
 # Run MTRs
 MySQL test cases are used to make sure 
 ```
