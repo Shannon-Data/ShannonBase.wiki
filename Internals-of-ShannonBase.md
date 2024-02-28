@@ -76,7 +76,7 @@ MySQL Cluster has a unique parallel query engine. It gives a consistent consolid
 ## Rapid, A In-Memory Column Store Secondary Engine
 
 # Internals
-## Getting TRX_ID from InnoDB
+## 1 Getting TRX_ID from InnoDB
 
 In Shannonbase, we have introduced a hidden column, db_trx_id, designed to store the trxid from InnoDB records. When executing the secondary_load command in Shannonbase, a full table scan is performed on the specified loaded table, and all visible records in the table are loaded into the Shannonbase Rapid engine. Therefore, the trxid for each record is similarly loaded into the Shannonbase Rapid engine in columnar format. 
 The following picture illustrates the internal layout of a row in innodb engine.
@@ -87,7 +87,7 @@ When a row loaded into ShannonBase Rapid Engine, it's divided into parts, each f
 
 In order to identify the visibility of a columar, a `TRX_ID` was attached, which got from its row information. An invisible field, `Field_sys_trx_id`, employed into Shannonbase to store the `TRX_ID` when we do full table scan in `alter table xxx secondary_load` executing stage.
 
-### The ghost column, `Field_sys_trx_id`
+### 1.1 The ghost column, `Field_sys_trx_id`
 ```
 /**
  Field_sys_trx_id represented as an system column DB_TRX_ID  used for getting
@@ -130,7 +130,7 @@ class Field_sys_trx_id : public Field_longlong {
 };
 
 ```
-### Adding and Filling the ghost column
+### 1.2 Adding and Filling the ghost column
 
 In open table stage, MySQL will filling the `TABLE_SHARE` from `dd`. Therefore, in order to keep `TRX_ID`, we need add a ghost column, 'Field_sys_trx_id' to the end of all use defined field.  In `open_table_from_share`, we allocate an extra `Field` to keep `Field_sys_trx_id`.
 ```
@@ -235,7 +235,7 @@ static bool find_record_length(const dd::Table &table, size_t min_length,
 
 By now, all the tables should have an extra invisible column, `Field_sys_trx_id`.
 
-### Building the template for InnoDB
+### 1.3 Building the template for InnoDB
 The template is used in fast retrieval of just those column values MySQL needs in its processing. It used by `m_prebuilt` when we start to scan data in
 innodb.
 
@@ -257,7 +257,7 @@ void ha_innobase::build_template(bool whole_row) {
   ...
 ```
 
-### Filling `TRX_ID` in InnoDB
+### 1.4 Filling `TRX_ID` in InnoDB
 In InnoDB `row_sel_field_store_in_mysql_format` function, It transform a row in innodb format to mysql format. 
 ```
 /** Convert a non-SQL-NULL field from Innobase format to MySQL format. */
@@ -292,6 +292,13 @@ void row_sel_field_store_in_mysql_format_func(
       break;
    ...
 ```
+
+### 1.5 SQL Layer
+
+***THE GHOST COLUMN IS INVISIBLE TO USER, THEREFORE, IT DONT ENABLE IN SQL LAYER***
+
+### 1.6 Miscelleous
+It only USE in InnoDB, not in MyISAM.
 
 # Run MTRs
 MySQL test cases are used to make sure 
