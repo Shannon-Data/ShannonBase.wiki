@@ -74,3 +74,5 @@ Some aggregation functions such as count(), sum(), and avg() can be executed in 
 MySQL Cluster has a unique parallel query engine. It gives a consistent consolidated transactional view of the entire distributed partitioned dataset. This makes designing and programming scaleable distributed applications straightforward and extremely simple. The developer can completely focus on the application logic and doesn’t need to think about data distribution.
 
 ## Rapid, A In-Memory Column Store Secondary Engine
+
+## Run MTRs
