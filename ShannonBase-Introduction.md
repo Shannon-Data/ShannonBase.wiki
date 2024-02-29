@@ -290,6 +290,7 @@ mysql> select * from performance_schema.rpd_column_id;
 
 ## Getting Started
 * How to build ShannonBase from source code
+
 step 0: Requirement Installation
 
 1: compiling tools:
