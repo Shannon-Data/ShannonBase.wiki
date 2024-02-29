@@ -1,6 +1,6 @@
 The practice cases of ShannonBase.
 
-# Using TPCH
+# Using TPC-H
 
 the script of creating table and loading data can be found here. https://github.com/Shannon-Data/heatwave-tpch/tree/main/TPCH.
 
