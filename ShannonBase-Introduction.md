@@ -290,6 +290,47 @@ mysql> select * from performance_schema.rpd_column_id;
 
 ## Getting Started
 * How to build ShannonBase from source code
+step 0: Requirement Installation
+
+1: compiling tools:
+
+```
+apt-get install -y g++
+apt-get install -y libbison-dev
+apt-get install -y flex
+apt-get install -y clang-format
+apt-get install -y lcov
+apt-get install -y pkg-config
+```
+
+2: Cmake
+```
+apt-get install -y cmake
+```
+
+3: tools
+```
+apt-get install -y git
+apt-get install -y wget
+apt-get install -y tar
+apt-get install -y bzip2
+apt-get install -y unzip
+```
+
+4: openssl etc.
+```
+apt-get install -y libssl-dev
+apt-get install -y libncurses-dev
+apt-get install -y  libudev-dev
+apt-get install -y libgsasl-dev
+apt-get install -y libldap-dev
+```
+
+5: Boost [from source code]
+```
+wget https://boostorg.jfrog.io/artifactory/main/release/1.77.0/source/boost_1_77_0.tar.bz2
+tar -xvf boost_1_77_0.tar.bz2 && cd boost_1_77_0 && ./bootstrap.sh && ./b2  && ./b2 install
+```
 
 step 1: clone the source code from Shannonbase Repo
 ```
