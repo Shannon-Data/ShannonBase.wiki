@@ -47,15 +47,15 @@ The rpd_column_id table provides information about columns of tables that are lo
 
 The rpd_column_id table has these columns:
 
-ID
+**_ID_**
 
 A unique identifier for the column.
 
-TABLE_ID
+**_TABLE_ID_**
 
 The ID of the table to which the column belongs.
 
-COLUMN_NAME
+**_COLUMN_NAME_**
 
 The column name.
 
@@ -65,124 +65,125 @@ The rpd_columns table provides column encoding information for columns of tables
 
 The rpd_columns table has these columns:
 
-TABLE_ID
+**_TABLE_ID_**
 
 A unique identifier for the table.
 
-COLUMN_ID
+**_COLUMN_ID_**
 
 A unique identifier for the table column.
 
-NDV
+**_NDV_**
 
 The number of distinct values in the column.
 
-ENCODING
+**_ENCODING_**
 
 The type of encoding used.
 
-DATA_PLACEMENT_INDEX
+**_DATA_PLACEMENT_INDEX_**
 
 None
 
-DICT_SIZE_BTYES
+**_DICT_SIZE_BTYES_**
 
 The dictionary size per column, in row count.
 
 3：performance_schema.rpd_preload_stats 
 
-TABLE_SCHEMA
+**_TABLE_SCHEMA_**
 
 The schema name.
 
-TABLE_NAME
+**_TABLE_NAME_**
 
 The table name.
 
-COLUMN_NAME
+**_COLUMN_NAME_**
 
 The column name.
 
-AVG_BYTE_WIDTH_INC_NULL
+**_AVG_BYTE_WIDTH_INC_NULL_**
 
 The average byte width of the column. The average value includes NULL values.
 
 4: performance_schema.rpd_table_id 
 
-ID
+**_ID_**
 
 A unique identifier for the table.
 
-NAME
+**_NAME_**
 
 The full table name including the schema.
 
-SCHEMA_NAME
+**_SCHEMA_NAME_**
 
 The schema name.
 
-TABLE_NAME
+**_TABLE_NAME_**
 
 The table name.
 
 5： performance_schema.rpd_tables (Not avaiable now)
-ID
+
+**_ID_**
 
 A unique identifier for the table.
 
-SNAPSHOT_SCN
+**_SNAPSHOT_SCN_**
 
 The system change number (SCN) of the table snapshot. The SCN is an internal number that represents a point in time according to the system logical clock that the table snapshot was transactionally consistent with the source table.
 
-PERSISTED_SCN
+**_PERSISTED_SCN_**
 
 The SCN up to which changes are persisted.
 
-POOL_TYPE
+**_POOL_TYPE_**
 
 The load pool type of the table. Possible values are RAPID_LOAD_POOL_SNAPSHOT and RAPID_LOAD_POOL_TRANSACTIONAL.
 
-DATA_PLACEMENT_TYPE
+**_DATA_PLACEMENT_TYPE_**
 
 The data placement type.
 
-NROWS
+**_NROWS_**
 
 The number of rows that are loaded for the table. The value is set initially when the table is loaded, and updated as changes are propagated.
 
-LOAD_STATUS
+**_LOAD_STATUS_**
 
 The load status of the table. Statuses include:
 
-NOLOAD_RPDGSTABSTATE
+**_NOLOAD_RPDGSTABSTATE_**
 
 The table is not yet loaded.
 
-LOADING_RPDGSTABSTATE
+**_LOADING_RPDGSTABSTATE_**
 
 The table is being loaded.
 
-AVAIL_RPDGSTABSTATE
+**_AVAIL_RPDGSTABSTATE_**
 
 The table is loaded and available for queries.
 
-UNLOADING_RPDGSTABSTATE
+**_UNLOADING_RPDGSTABSTATE_**
 
 The table is being unloaded.
 
-INRECOVERY_RPDGSTABSTATE
+**_INRECOVERY_RPDGSTABSTATE_**
 
 The table is being recovered. After completion of the recovery operation, the table is placed back in the UNAVAIL_RPDGSTABSTATE state if there are pending recoveries.
 
-STALE_RPDGSTABSTATE
+**_STALE_RPDGSTABSTATE_**
 
 A failure during change propagation, and the table has become stale.
 
-UNAVAIL_RPDGSTABSTATE
+**_UNAVAIL_RPDGSTABSTATE_**
 
 The table is unavailable.
 
-LOAD_PROGRESS
+**_LOAD_PROGRESS_**
 
 The load progress of the table expressed as a percentage value.
 
@@ -198,43 +199,43 @@ For Lakehouse, the following values are returned:
 
 100%: data load is complete.
 
-SIZE_BYTES
+**_SIZE_BYTES_**
 
 The amount of data loaded for the table, in bytes.
 
-TRANSFORMATION_BYTES:
+**_TRANSFORMATION_BYTES_**
 
 The total size of raw Lakehouse data transformed, in bytes.
 
-NROWS:
+**_NROWS_**
 
 The number of rows loaded to the external table.
 
-QUERY_COUNT
+**_QUERY_COUNT_**
 
 The number of queries that referenced the table.
 
-LAST_QUERIED
+**_LAST_QUERIED_**
 
 The timestamp of the last query that referenced the table.
 
-LOAD_START_TIMESTAMP
+**_LOAD_START_TIMESTAMP_**
 
 The load start timestamp for the table.
 
-LOAD_END_TIMESTAMP
+**_LOAD_END_TIMESTAMP_**
 
 The load completion timestamp for the table.
 
-RECOVERY_SOURCE
+**_RECOVERY_SOURCE_**
 
 Indicates the source of the last successful recovery for a table. The values are MySQL, that is InnoDB, or ObjectStorage.
 
-RECOVERY_START_TIMESTAMP
+**_RECOVERY_START_TIMESTAMP_**
 
 The timestamp when the latest successful recovery started.
 
-RECOVERY_END_TIMESTAMP
+**_RECOVERY_END_TIMESTAMP_**
 
 The timestamp when the latest successful recovery ended.
 
