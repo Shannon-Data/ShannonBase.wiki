@@ -1351,7 +1351,8 @@ BEGIN
             SET MESSAGE_TEXT = v_db_err_msg;
     END IF; 
 END$$
-DELIMITER ;```
+DELIMITER ;
+```
 Besides, system procedures added, some system SQL functions also added, which used to invoke ML functions to perform the ML tasks.
 
 ## 4.2 System SQL functions
