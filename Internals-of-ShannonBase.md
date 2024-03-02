@@ -1236,10 +1236,11 @@ In reading table stage, we get the string text by its id via location dictionary
       std::make_unique<Compress::Dictionary>(m_header->m_encoding_type);
 ```
 
+# 4 AutoML
+In ShannonBase, we support several MLs.
 
-
-# 4 Run MTRs
-MySQL test cases are used to make sure 
+# 5 Run MTRs
+MySQL test cases are used to make sure your features dont broken the others.
 ```
 ./mtr --suite=xxx--nowarnings --force --nocheck-testcases --retry=0 [--sanitize] --parallel=5
 ```
