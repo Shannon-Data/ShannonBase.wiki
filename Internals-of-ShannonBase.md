@@ -1237,7 +1237,7 @@ In reading table stage, we get the string text by its id via location dictionary
 ```
 
 # 4 AutoML
-## 4.1 System procedures, `sys.ml_xxx`.
+## 4.1 System procedures, `sys.ml_xxx`
 In ShannonBase, we support several MLs.
 In `${source_code_dir}/scripts/sys_schema/procedures` folder, we added some system procedures, and which will be added into `sys.xxx` after mysql initialization.
 
@@ -1350,7 +1350,7 @@ DELIMITER ;
 ```
 Besides, system procedures added, some system SQL functions also added, which used to invoke ML functions to perform the ML tasks.
 
-## 4.2 System SQL functions.
+## 4.2 System SQL functions
 
 
 # 5 Run MTRs
