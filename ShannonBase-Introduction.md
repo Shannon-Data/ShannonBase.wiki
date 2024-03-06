@@ -380,8 +380,10 @@ step 6: run shannonbase
 ```
  /path-to-shannbase-bin/bin//mysqld --defaults-file=/path-to-shannonbase-bin/my.cnf   --user=xxx &  
 ```
-**New added configuration params**,  `ml_config_path` is added to `mysqld` section in `my.cnf`.
-It's used to set the path of configuration file of ML.
+
+**New added configuration params**,  
+`ml_config_path` is added to `mysqld` section in `my.cnf`.
+It's used to set the path of configuration file of ML.  
 ```
 ml_config_path=/home/lihao/workshop/shannon-bin/train.conf
 ```
