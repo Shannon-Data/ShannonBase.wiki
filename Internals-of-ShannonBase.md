@@ -1379,8 +1379,9 @@ static const std::pair<const char *, Create_func *> func_array[] = {
 ```
 and in `item_func.xx`, the implementations are in these two files.
 
+# 5 Populating the changes from InnoDB to Rapid
 
-# 5 Run MTRs
+# 6 Run MTRs
 MySQL test cases are used to make sure your features dont broken the others.
 ```
 ./mtr --suite=xxx--nowarnings --force --nocheck-testcases --retry=0 [--sanitize] --parallel=5
