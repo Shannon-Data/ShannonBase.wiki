@@ -1380,6 +1380,22 @@ static const std::pair<const char *, Create_func *> func_array[] = {
 and in `item_func.xx`, the implementations are in these two files.
 
 # 5 Populating the changes from InnoDB to Rapid
+As a htap database, ShannonBase has abilitiy of populating the changes in innodb to rapid in real-time, which make it can do real time analytical workloads.
+
+Shannonbase use redo log to archive this population. When a transaction do `commit`, it will write some redo logs. Therefore, we can have a copy of this redo log, and then parse it to apply these changes to rapid engine.
+
+Base the idea of above, we use a circular ring buffer to store these redo log. Only, the redo logs of `insert`, `delete`, and `update` operation will be stored into ring buffer. 
+
+A backgroud thread will be launched after `alter table xxx secondary_load` statement executed. And, it will be stopped when all loaded tables are unloaded from rapid engine.
+
+If you want to know the status info of rapid engine, you can use `show engine innodb status` to list all informations including rapid engine. Here, we dont split rapid engine status information from innodb's because rapid is a sub-engine of innodb. The innodb engine is primary engine, the rapid is secondary one.
+
+## 5.1 Circular buffer.
+![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/3fc667e7-186a-45e0-b18e-9068ccab354e)
+[pic from wikipedia]
+
+we incorporate a ring buffer to store the new comming innodb redo logs. It's lock free circular buffer.
+
 
 # 6 Run MTRs
 MySQL test cases are used to make sure your features dont broken the others.
