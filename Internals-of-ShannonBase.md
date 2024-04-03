@@ -1391,14 +1391,57 @@ A backgroud thread will be launched after `alter table xxx secondary_load` state
 If you want to know the status info of rapid engine, you can use `show engine innodb status` to list all informations including rapid engine. Here, we dont split rapid engine status information from innodb's because rapid is a sub-engine of innodb. The innodb engine is primary engine, the rapid is secondary one.
 
 ## 5.1 Circular buffer.
-![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/3fc667e7-186a-45e0-b18e-9068ccab354e)
+![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/dd2efa4e-8f33-4e0c-8cc9-d84c45f6c13d)  
 [pic from wikipedia]
 
-we incorporate a ring buffer to store the new comming innodb redo logs. It's lock free circular buffer.
+we incorporate a ring buffer to store the new comming innodb redo logs. It's lock free circular buffer. For more information about ring buffer,pls refer to related materials.
+
+## 5.2 Background Thread
+A new backgroup thread employed to monitor the ring buffer. when a new redo log come, it will be waked up and start to process this redo log. After that it wil hibernate until another new redo log comes.
+
+in `populate.cpp`, the implementation of this thread be given. `parse_log_func` is the thread function.
+```
+static void parse_log_func (log_t *log_ptr) {
+  std::unique_ptr<THD> log_pop_thread_thd {nullptr};
+  if (current_thd == nullptr) {
+    log_pop_thread_thd.reset(create_internal_thd());
+    ut_ad(current_thd == log_pop_thread_thd.get());
+  }
+  
+  os_event_reset(log_ptr->rapid_events[0]);
+   //here we have a notifiyer, when checkpoint_lsn/flushed_lsn > rapid_lsn to start pop
+  while (sys_pop_started.load(std::memory_order_seq_cst)) {
+    auto stop_condition = [&](bool wait) {
+      if (sys_population_buffer->readAvailable()) {
+        return true;
+      }
+      if (wait) { //do somthing in waiting
+      }
+      return false;
+    };
+
+    os_event_wait_for(log_ptr->rapid_events[0], MAX_LOG_POP_SPIN_COUNT,
+                      std::chrono::microseconds{100}, stop_condition);
+
+    sys_rapid_loop_count++;
+    MONITOR_INC(MONITOR_LOG_RAPID_MAIN_LOOPS);
+
+    auto size = sys_population_buffer->readAvailable();
+    byte* from_ptr = sys_population_buffer->peek();
+    LogParser parse_log;
+    uint parsed_bytes = parse_log.parse_redo(from_ptr, from_ptr + size);
+    sys_population_buffer->remove(parsed_bytes);
+  } //wile(pop_started)
+
+  destroy_internal_thd(current_thd);
+  log_pop_thread_thd.reset(nullptr);
+  sys_pop_started.store(false, std::memory_order_seq_cst);
+}
+```
 
 
 # 6 Run MTRs
-MySQL test cases are used to make sure your features dont broken the others.
+MySQL test cases are used to make sure your features dont brake the others correctness.
 ```
 ./mtr --suite=xxx--nowarnings --force --nocheck-testcases --retry=0 [--sanitize] --parallel=5
 ```
