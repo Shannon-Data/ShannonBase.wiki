@@ -1389,6 +1389,7 @@ Base the idea of above, we use a circular ring buffer to store these redo log. O
 A backgroud thread will be launched after `alter table xxx secondary_load` statement executed. And, it will be stopped when all loaded tables are unloaded from rapid engine.
 
 If you want to know the status info of rapid engine, you can use `show engine innodb status` to list all informations including rapid engine. Here, we dont split rapid engine status information from innodb's because rapid is a sub-engine of innodb. The innodb engine is primary engine, the rapid is secondary one.
+![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/a718787d-7885-4849-92ce-cea3b0d94b9e)
 
 ## 5.1 Circular buffer.
 ![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/dd2efa4e-8f33-4e0c-8cc9-d84c45f6c13d)  
