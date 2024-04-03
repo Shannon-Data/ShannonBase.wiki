@@ -1439,6 +1439,59 @@ static void parse_log_func (log_t *log_ptr) {
 }
 ```
 
+in `Populator::start_change_populate_threads`, we start this background thread.
+```
+void Populator::start_change_populate_threads() {
+  if (!Populator::log_pop_thread_is_active()) {
+    sys_log_rapid_thread =
+      os_thread_create(rapid_populate_thread_key, 0, parse_log_func, log_sys);
+    ShannonBase::Populate::sys_pop_started = true;
+    sys_log_rapid_thread.start();
+  }
+}
+```
+To use `end_change_populate_threads` to stop this background thread.
+```
+void Populator::end_change_populate_threads() {
+  sys_pop_started.store(false, std::memory_order_seq_cst);
+}
+```
+
+## 5.3 Adding the redo logs
+As we known, redo log will be written when transaction be commmitted. Therefore, if the redo log is `MLOG_REC_INSERT`, `MLOG_REC_DELETE` and `MLOG_REC_UPDATE_IN_PLACE`, we add these redo log records into the ring buffer, then start to process these redo log records.
+
+In `log_buffer_write` function, the redo log records firstly will be inserted into redo log buffer. And, at this point, we add our logic here, also making a copy of that.
+
+```
+lsn_t log_buffer_write(log_t &log, const byte *str, size_t str_len,
+                       lsn_t start_lsn) {
+  ut_ad(rw_lock_own(log.sn_lock_inst, RW_LOCK_S));
+  ...  
+    log_sync_point("log_buffer_write_before_memcpy");
+
+    /* This is the critical memcpy operation, which copies data
+    from internal mtr's buffer to the shared log buffer. */
+    std::memcpy(ptr, str, len);
+    auto type = mlog_id_t(*ptr & ~MLOG_SINGLE_REC_FLAG);
+    if (ShannonBase::Populate::Populator::log_pop_thread_is_active() &&
+        (type == MLOG_REC_INSERT ||
+        type == MLOG_REC_INSERT_8027 ||
+        type == MLOG_COMP_REC_INSERT_8027 ||
+        type == MLOG_REC_DELETE ||
+        type == MLOG_REC_DELETE_8027 ||
+        type == MLOG_COMP_REC_DELETE_8027||
+        type == MLOG_COMP_REC_UPDATE_IN_PLACE_8027 ||
+        type == MLOG_REC_UPDATE_IN_PLACE)) {
+      ShannonBase::Populate::sys_population_buffer->writeBuff(str, len);
+      os_event_set(log.rapid_events[0]);
+    }
+  ... 
+```
+Here, `sys_population_buffer` is our defined ring buffer. After log records write up, it send a notification to change pop thread.
+```
+os_event_set(log.rapid_events[0]);
+```
+
 
 # 6 Run MTRs
 MySQL test cases are used to make sure your features dont brake the others correctness.
