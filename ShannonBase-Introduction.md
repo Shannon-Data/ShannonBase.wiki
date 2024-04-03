@@ -433,6 +433,10 @@ The following types has been supported in shannon rapid engine. (will be updated
 
 > 3: datetime
 
+
+ver 0.2, 2024-02-02
+* Changes pop
+> Enable innodb changes to rapid.
 ---
 
 ## Limitations
