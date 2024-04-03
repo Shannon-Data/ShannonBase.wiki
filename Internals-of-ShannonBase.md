@@ -1492,6 +1492,45 @@ Here, `sys_population_buffer` is our defined ring buffer. After log records writ
 os_event_set(log.rapid_events[0]);
 ```
 
+## 5.3 Parsing redo log
+`LogParser` is used to parse the redo log and apply the changes to rapid. the function entry is `uint LogParser::parse_redo(byte* ptr, byte* end_ptr)`.
+The format of redo log can be found at [redo log format](https://dev.mysql.com/doc/dev/mysql-server/latest/PAGE_INNODB_REDO_LOG_FORMAT.html).
+
+```
+uint LogParser::parse_multi_rec(byte *ptr, byte *end_ptr) {
+  ut_a(end_ptr >= ptr);
+  return (end_ptr - ptr);
+}
+// handle single mtr
+uint LogParser::parse_redo(byte* ptr, byte* end_ptr) {
+/**
+ * after secondary_load command excuted, all the data read from data file. the last
+ * checkpoint lsn makes all the data lsn is samller than it were written to data file.
+*/
+    if (ptr == end_ptr) {
+      return 0;
+    }
+
+    bool single_rec;
+    switch (*ptr) {
+#ifdef UNIV_LOG_LSN_DEBUG
+      case MLOG_LSN:
+#endif /* UNIV_LOG_LSN_DEBUG */
+      case MLOG_DUMMY_RECORD:
+        single_rec = true;
+        break;
+      default:
+        single_rec = !!(*ptr & MLOG_SINGLE_REC_FLAG);
+    }
+
+    return (single_rec) ?  parse_single_rec(ptr, end_ptr) :
+                           parse_multi_rec(ptr, end_ptr);
+}
+```
+
+`parse_cur_and_apply_insert_rec`, `parse_cur_and_apply_delete_rec` and `parse_cur_update_in_place_and_apply` are used to process `insert`, `delete` and `update` all three types of redo log.
+
+for more information about the these three functions, pls ref to the source code at:
 
 # 6 Run MTRs
 MySQL test cases are used to make sure your features dont brake the others correctness.
