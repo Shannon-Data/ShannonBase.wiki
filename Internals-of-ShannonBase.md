@@ -1530,7 +1530,7 @@ uint LogParser::parse_redo(byte* ptr, byte* end_ptr) {
 
 `parse_cur_and_apply_insert_rec`, `parse_cur_and_apply_delete_rec` and `parse_cur_update_in_place_and_apply` are used to process `insert`, `delete` and `update` all three types of redo log.
 
-for more information about the these three functions, pls ref to the source code at:
+for more information about the these three functions, pls ref to the source code at: [implementation](https://github.com/Shannon-Data/ShannonBase/blob/main/storage/rapid_engine/populate/log_parser.cpp)
 
 # 6 Run MTRs
 MySQL test cases are used to make sure your features dont brake the others correctness.
