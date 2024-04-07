@@ -1475,20 +1475,20 @@ lsn_t log_buffer_write(log_t &log, const byte *str, size_t str_len,
     std::memcpy(ptr, str, len);
     auto type = mlog_id_t(*ptr & ~MLOG_SINGLE_REC_FLAG);
     if (ShannonBase::Populate::Populator::log_pop_thread_is_active() &&
+        !recv_recovery_is_on() &&
         (type == MLOG_REC_INSERT ||
         type == MLOG_REC_INSERT_8027 ||
         type == MLOG_COMP_REC_INSERT_8027 ||
-        type == MLOG_REC_DELETE ||
-        type == MLOG_REC_DELETE_8027 ||
-        type == MLOG_COMP_REC_DELETE_8027||
+        type == MLOG_REC_CLUST_DELETE_MARK ||
+        type == MLOG_REC_CLUST_DELETE_MARK_8027 ||
         type == MLOG_COMP_REC_UPDATE_IN_PLACE_8027 ||
         type == MLOG_REC_UPDATE_IN_PLACE)) {
-      ShannonBase::Populate::sys_population_buffer->writeBuff(str, len);
-      os_event_set(log.rapid_events[0]);
+        ShannonBase::Populate::sys_population_buffer->writeBuff(str, len);
+        //os_event_set(log.rapid_events[0]);
     }
   ... 
 ```
-Here, `sys_population_buffer` is our defined ring buffer. After log records write up, it send a notification to change pop thread.
+Here, `sys_population_buffer` is our defined ring buffer. After log records write up, it send a notification to change pop thread in `log_buffer_write_completed(...)`.
 ```
 os_event_set(log.rapid_events[0]);
 ```
