@@ -1380,7 +1380,7 @@ static const std::pair<const char *, Create_func *> func_array[] = {
 and in `item_func.xx`, the implementations are in these two files.
 
 # 5 Populating the changes from InnoDB to Rapid
-As a htap database, ShannonBase has abilitiy of populating the changes in innodb to rapid in real-time, which make it can do real time analytical workloads.
+As a htap database, ShannonBase has abilitiy of populating the changes in innodb to rapid in real-time, which makes it can do real time analytical workloads.
 
 Shannonbase use redo log to archive this population. When a transaction do `commit`, it will write some redo logs. Therefore, we can have a copy of this redo log, and then parse it to apply these changes to rapid engine.
 
