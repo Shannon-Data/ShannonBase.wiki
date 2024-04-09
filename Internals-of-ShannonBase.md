@@ -1474,7 +1474,8 @@ lsn_t log_buffer_write(log_t &log, const byte *str, size_t str_len,
     from internal mtr's buffer to the shared log buffer. */
     std::memcpy(ptr, str, len);
     auto type = mlog_id_t(*ptr & ~MLOG_SINGLE_REC_FLAG);
-    if (ShannonBase::Populate::Populator::log_pop_thread_is_active()) {
+    if (ShannonBase::Populate::Populator::log_pop_thread_is_active() &&
+        !recv_recovery_is_on()) {
         ShannonBase::Populate::sys_population_buffer->writeBuff(str, len);
     }
   ... 
