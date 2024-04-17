@@ -1,2 +1,2 @@
-### **Welcome to the ShannonBase wiki!**
+**Welcome to the ShannonBase wiki!**
 
