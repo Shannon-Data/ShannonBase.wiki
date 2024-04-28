@@ -1532,6 +1532,32 @@ In ShannonBase, performance_schema tables're added to store the informmation tha
 Now taking `rpd_column_id` as an instance, In `storage/perfschema` directorr, a file named `table_rpd_column_id.cc` added, and the corresponding CMakefile modified also. After that, in `pfs_engine.table.cc`, adding a table share into `all_shares`.
 
 ```
+mysql> show tables like "%rpd%";
++--------------------------------------+
+| Tables_in_performance_schema (%rpd%) |
++--------------------------------------+
+| rpd_column_id                        |
+| rpd_columns                          |
+| rpd_preload_stats                    |
+| rpd_table_id                         |
+| rpd_tables                           |
++--------------------------------------+
+5 rows in set (0.04 sec)
+
+
+mysql> show create table rpd_column_id \G
+*************************** 1. row ***************************
+       Table: rpd_column_id
+Create Table: CREATE TABLE `rpd_column_id` (
+  `ID` bigint unsigned NOT NULL,
+  `TABLE_ID` bigint unsigned NOT NULL,
+  `COLUMN_NAME` char(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL
+) ENGINE=PERFORMANCE_SCHEMA DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+1 row in set (0.02 sec)
+
+```
+
+```
 static PFS_engine_table_share *all_shares[] = {
     &table_cond_instances::m_share,
     &table_error_log::m_share,
@@ -1636,6 +1662,7 @@ int table_rpd_column_id::read_row_values(TABLE *table,
   return 0;
 }
 ```
+
 
 # 7 Run MTRs
 MySQL test cases are used to make sure your features dont brake the others correctness.
