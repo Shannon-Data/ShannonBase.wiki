@@ -1525,7 +1525,119 @@ uint LogParser::parse_redo(byte* ptr, byte* end_ptr) {
 
 for more information about the these three functions, pls ref to the source code at: [implementation](https://github.com/Shannon-Data/ShannonBase/blob/main/storage/rapid_engine/populate/log_parser.cpp)
 
-# 6 Run MTRs
+# 6 Performance_schema
+In ShannonBase, performance_schema tables're added to store the informmation that Rapid created. Sucha as, the information of loaded tables and fields.
+`rpd_column_id`, `rpd_columns`, `rpd_preload_stats`, `rpd_table_id` and `rpd_tables` are added. 
+
+Now taking `rpd_column_id` as an instance, In `storage/perfschema` directorr, a file named `table_rpd_column_id.cc` added, and the corresponding CMakefile modified also. After that, in `pfs_engine.table.cc`, adding a table share into `all_shares`.
+
+```
+static PFS_engine_table_share *all_shares[] = {
+    &table_cond_instances::m_share,
+    &table_error_log::m_share,
+    &table_events_waits_current::m_share,
+    &table_events_waits_history::m_share,
+    &table_events_waits_history_long::m_share,
+    ...
+    &table_rpl_async_connection_failover_managed::m_share,
+    &table_rpd_column_id::m_share,
+    &table_rpd_columns::m_share,
+    &table_rpd_table_id::m_share,
+    &table_rpd_tables::m_share,
+    &table_rpd_preload_stats::m_share,
+
+    &table_log_status::m_share,
+
+    &table_prepared_stmt_instances::m_share,
+    ...
+```
+
+## 6.1 Table definition
+First of all, it's to define the table definitions. 
+```
+Plugin_table table_rpd_column_id::m_table_def(
+    /* Schema name */
+    "performance_schema",
+    /* Name */
+    "rpd_column_id",
+    /* Definition */
+    "  ID BIGINT unsigned not null,\n"
+    "  TABLE_ID BIGINT unsigned not null,\n"
+    "  COLUMN_NAME CHAR(128) collate utf8mb4_bin not null\n",
+    /* Options */
+    " ENGINE=PERFORMANCE_SCHEMA",
+    /* Tablespace */
+    nullptr);
+```
+and table share is defined as 
+```
+PFS_engine_table_share table_rpd_column_id::m_share = {
+    &pfs_readonly_acl,
+    &table_rpd_column_id::create,
+    nullptr, /* write_row */
+    nullptr, /* delete_all_rows */
+    table_rpd_column_id::get_row_count,
+    sizeof(pos_t), /* ref length */
+    &m_table_lock,
+    &m_table_def,
+    true, /* perpetual */
+    PFS_engine_table_proxy(),
+    {0},
+    false /* m_in_purgatory */
+};
+```
+The defintions will be executed at bootstrap stage.
+
+## 6.2 Impl the adding and query data
+
+```
+int table_rpd_column_id::make_row(uint index[[maybe_unused]]) {
+  DBUG_TRACE;
+  // Set default values.
+  if (index >= ShannonBase::meta_rpd_columns_infos.size()) {
+    return HA_ERR_END_OF_FILE;
+  } else {
+    m_row.column_id = ShannonBase::meta_rpd_columns_infos[index].column_id;
+    m_row.table_id = ShannonBase::meta_rpd_columns_infos[index].table_id;
+
+    strncpy(m_row.column_name, ShannonBase::meta_rpd_columns_infos[index].column_name,
+            sizeof(m_row.column_name));
+    m_row.column_name_length = strlen(ShannonBase::meta_rpd_columns_infos[index].column_name);
+  }
+  return 0;
+}
+
+int table_rpd_column_id::read_row_values(TABLE *table,
+                                         unsigned char *buf,
+                                         Field **fields,
+                                         bool read_all) {
+  Field *f;
+
+  //assert(table->s->null_bytes == 0);
+  buf[0] = 0;
+
+  for (; (f = *fields); fields++) {
+    if (read_all || bitmap_is_set(table->read_set, f->field_index())) {
+      switch (f->field_index()) {
+        case 0: /** colum_id */
+          set_field_ulonglong(f, m_row.column_id);
+          break;
+        case 1: /** table_id */
+          set_field_ulonglong(f, m_row.table_id);
+          break;
+        case 2: /** column name */
+          set_field_char_utf8mb4(f, m_row.column_name, m_row.column_name_length);
+          break;
+        default:
+          assert(false);
+      }
+    }
+  }
+  return 0;
+}
+```
+
+# 7 Run MTRs
 MySQL test cases are used to make sure your features dont brake the others correctness.
 ```
 ./mtr --suite=xxx--nowarnings --force --nocheck-testcases --retry=0 [--sanitize] --parallel=5
