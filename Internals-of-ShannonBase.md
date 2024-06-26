@@ -1663,8 +1663,15 @@ int table_rpd_column_id::read_row_values(TABLE *table,
 }
 ```
 
+# 7 Parallel Query Processing
+## 7.1 Overview
+The parallel query processing has two parts: InnoDB parallel and SQL parallel processing. In innodb, do parallel scanning, and in sql layer do parallel sql processing. It divide the SQL statement into piece of sub-sql statements, then executing these sub-sql statements in parallel. 
 
-# 7 Run MTRs
+## 7.2 InnoDB Parallel Processing
+
+## 7.3 SQL Parallel Processing
+
+# 8 Run MTRs
 MySQL test cases are used to make sure your features dont brake the others correctness.
 ```
 ./mtr --suite=xxx--nowarnings --force --nocheck-testcases --retry=0 [--sanitize] --parallel=5
