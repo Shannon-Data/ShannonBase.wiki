@@ -1663,14 +1663,257 @@ int table_rpd_column_id::read_row_values(TABLE *table,
 }
 ```
 
-# 7 Parallel Query Processing
+# 7 Javascript Stored Procedure
 ## 7.1 Overview
-The parallel query processing has two parts: InnoDB parallel and SQL parallel processing. In innodb, do parallel scanning, and in sql layer do parallel sql processing. It divide the SQL statement into piece of sub-sql statements, then executing these sub-sql statements in parallel. 
+avaScript for Shannonbase MySQL is a new feature available. It allows users to write JavaScript stored functions in the server that are executed via JerryScript, which is a lightweight javascript engine. The JavaScript functions can manipulate existing MySQL data irrespective of the underlying storage engine (or rapid engine), i.e., InnoDB, all work transparently.
 
-## 7.2 InnoDB Parallel Processing
+Users can now re-organize applications and move the data-intensive complex operations closer to their data, this reduces the cloud egress cost and the effort required to maintain data pipelines. In addition, it improves end-to-end application performance and security by eliminating the need for client-server data movement.
 
-## 7.3 SQL Parallel Processing
+## 7.2 Challenges
+Even with rich transaction processing, analytics, and machine learning inside the database, complex and rapidly evolving data-intensive applications still force the user to move large amount of data into the client side of applications. This is done to access the rich procedural programming language eco-system not available inside the database. Enabling the same capability in the database has some practical challenges:
 
+- Limitation of SQL
+MySQL allows stored programs in SQL procedural-dialect “Compound Statements” . This allows users to deploy server-side programs but comes with limitations. SQL stored programs are interpreted and do not take advantage of compiler optimizations. Furthermore, the SQL dialects lack basic features compared to modern language runtime, such as user-defined types, containers (arrays, maps), and functional programming constructs. This makes it hard for the user to implement complex logic.
+
+- Ecosystem of Development
+Only allowing procedural language runtime inside the database is not sufficient, the challenge is to give developers the freedom to use the development ecosystem that comes with the language runtime. The development ecosystem may include tools such as 3rd party package managers, debuggers, editors, testing frameworks, etc.
+
+- Data Access API
+Accessing and manipulating database data is central to procedural language integration. Introducing a new data access API to the developer community introduces a steep learning curve and hinders adoption. Reusing interfaces such as existing5 Business / Technical Brief / JavaScript for HeatWave MySQL
+Copyright © 2024, Oracle and/or its affiliates / Public database client-server connectors and ORMs does not directly map to the needs of server-centric data processing.
+
+- Security
+Adding a new execution engine in the database server means expanding the attack surface for the database against new vulnerabilities. It also means preventing unnecessary access to valuable compute and memory resources by the procedural code that would have been otherwise used by the database.
+
+[all above comes from Oracle, rights to it]
+
+
+## 7.3 Usage
+The syntax of Javascript stored procedure is same as SQL's. You, also, can use `create function` to create a new javascript stored procedure, using `show create function` to show the content of this SP(stored procedure).  
+```
+ CREATE FUNCTION js_pow(arg1 INT, arg2 INT) 
+    RETURNS INT LANGUAGE JAVASCRIPT 
+    AS 
+    $$
+     let x = Math.pow(arg1, arg2);
+     return x;
+    $$
+```
+
+To show the script of `js_pow`
+```
+mysql> show create function js_pow \G
+*************************** 1. row ***************************
+            Function: js_pow
+            sql_mode: ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+     Create Function: CREATE DEFINER=`root`@`localhost` FUNCTION `js_pow`(arg1 INT, arg2 INT) RETURNS int
+    NO SQL
+    LANGUAGE JAVASCRIPT
+AS $$
+     let x = Math.pow(arg1, arg2);
+     return x;
+    $$
+character_set_client: utf8mb4
+collation_connection: utf8mb4_0900_ai_ci
+  Database Collation: utf8mb4_general_ci
+1 row in set (0.00 sec)
+```
+
+After that javascript stored procedure be created successfully. we, now, can to use this function by using `select js_pow`.
+```
+mysql> select js_pow(4,5);
++-------------+
+| js_pow(4,5) |
++-------------+
+|        1024 |
++-------------+
+1 row in set (0.04 sec)
+```
+
+$$ 7.4 Internal implementation
+In this part, we will give explanation that what works have been added to support this feature. The syntax, first of all, is supported.
+In `sql_yacc.yy` and `lex.h`, a new keyword, called `JAVASCRIPT_SYM `, was added.
+![image](https://github.com/user-attachments/assets/d892cef7-479b-4f0e-beab-6dd366a3b568)
+and
+![image](https://github.com/user-attachments/assets/dff68962-ca4a-4360-bbf3-13a6798932e1)
+
+If the syntax is supported, the processing logic can be added. In `db_load_routine` of `sp.xx, a `defstr` of stored procedure was built up, and it will be compiled by `sp_copmile`. One thing, we should to know that if we are dealing with no-sql stored procedure, we do not care about the body of stored procedure. That's becuase of the dody string of no-sql will be compiled by extra compiler. Therefore, we built up the `defstr` according to languge type.
+```
+  switch (is_language_of(sp_chistics->language.str)) {
+    case enum_sp_language::SQL: {
+      if (!create_string(thd, &defstr, type, nullptr, 0, ssp_name, ssp_name_len,
+                        params, strlen(params), returns, strlen(returns), body,
+                        strlen(body), sp_chistics, user, host, sql_mode, false)) {
+        ret = SP_INTERNAL_ERROR;
+        goto end;
+      }
+    } break;
+    case enum_sp_language::JAVASCRIPT: {
+      /**Here, we just only need a declaration of a sp, the body we dont care. Because
+       * we need the params and its values,the return value field,etc, therefore, we
+       * remove the sp body. If it's with sp body, it will failed in sp_compile().*/
+      if (!create_string(thd, &declare_str, type, nullptr, 0, ssp_name, ssp_name_len,
+                        params, strlen(params), returns, strlen(returns), body,
+                        strlen(body), sp_chistics, user, host, sql_mode, false,
+                        false)) {
+        ret = SP_INTERNAL_ERROR;
+        goto end;
+      }
+    } break;
+    default: 
+      assert(false);
+    break;
+  }
+``` 
+
+To compile the stored procedure. 
+```
+    switch (is_language_of(sp_chistics->language.str)) {
+      case enum_sp_language::SQL:
+        *sphp = sp_compile(thd, &defstr, sql_mode, creation_ctx);
+        break;
+      case enum_sp_language::JAVASCRIPT: {
+        *sphp = sp_compile(thd, &declare_str, sql_mode, creation_ctx);
+        //reset the code body.
+        (*sphp)->code = {body, strlen(body)};
+        (*sphp)->m_body_utf8 = {body, strlen(body)};
+        (*sphp)->m_body = {body, strlen(body)};
+      }break;
+      default: assert(false);
+    }
+```
+
+After the stored procedure compiled correctly, the logic flow comes to process stage. In `sp_head::execute_function`, shannonbase start to do real works.
+
+![image](https://github.com/user-attachments/assets/91616094-48c1-4f52-a24f-27266f63775d)
+
+SQL stored procedure uses `excute`, and no-sql uses `execute_compiled_sp`, and the external uses `execute_external_routine` to run. In `execute_compiled_sp`, it compiles the stored procedure and executes it.
+```
+bool sp_head::execute_compiled_sp(THD* thd, Item **argp, uint argcount,
+                                  Field *return_value_fld) {
+  sp_extra_compiler* ext_compiler =
+    sp_head::get_instance(thd, sp_compiler_type::LANG_JAVASCRIPT,
+                          return_value_fld);
+  if (!ext_compiler) return true;
+
+  String code_str("", m_creation_ctx->get_client_cs());
+  for (auto index = 0u; index < argcount; index++) {
+    auto var = m_root_parsing_ctx->find_variable(index);
+    create_string(code_str, var, *(argp + index));
+  }
+  code_str.append(m_body_utf8.str, strlen(m_body_utf8.str));
+  String strstr = sp_extra_compiler::to_javascript(code_str);
+  strstr.ltrim();
+  strstr.rtrim();
+  if (ext_compiler->compile(strstr.c_ptr(), strstr.length())) {
+    my_error(ER_DEFINITION_CONTAINS_INVALID_STRING, MYF(0), "stored routine",
+             m_db.str, m_name.str, system_charset_info->csname, "parsed failed");
+    return true;
+  }
+
+  if (ext_compiler->execute()) {
+    my_error(ER_DEFINITION_CONTAINS_INVALID_STRING, MYF(0), "stored routine",
+             m_db.str, m_name.str, system_charset_info->csname, "execute failed");
+    return true;    
+  }
+  return false;
+}
+```
+
+Here, some new classes introduced in, they're used to deal with specific language. For example, javascript, R, ruby, etc.
+```
+enum class sp_compiler_type {
+  LANG_NONE,
+  LANG_JAVASCRIPT,
+  LANG_PYTHON,
+  LANG_R,
+  LANG_RUBY
+};
+
+class sp_extra_compiler {
+  public:
+    sp_extra_compiler(sp_compiler_type type, Field* fld) : m_type(type),
+      m_return_fld(fld) {}
+    virtual ~sp_extra_compiler() = default;
+    //compile the code.
+    virtual bool compile(const char* code, size_t code_len) = 0;
+    //execute the compiled code.
+    virtual bool execute() = 0;
+    //gets the result of execution.
+    virtual void result() = 0;
+    static String to_javascript(String& source);
+    sp_compiler_type m_type;
+    Field* m_return_fld;
+};
+
+class sp_extra_compiler_java : public sp_extra_compiler {
+  public:
+    sp_extra_compiler_java(Field* fld) :
+       sp_extra_compiler(sp_compiler_type::LANG_JAVASCRIPT, fld),
+       m_parsed_code{0}, m_ret_val{0}{}
+    virtual ~sp_extra_compiler_java();
+    bool compile(const char* code, size_t code_len) override;
+    bool execute() override;
+    void result() override;
+  private:
+    jerry_value_t m_parsed_code, m_ret_val;
+};
+```
+
+
+
+A typical call stack of calling a stored procedure.
+```
+#0  sp_rcontext::set_return_value (this=0x614000180070, thd=0x628000320100, return_value_item=0x613000ca1a70)
+    at /home/workshop/ShannonBase/sql/sp_rcontext.cc:148
+#1  0x0000560eafe9cad5 in sp_instr_freturn::exec_core (this=<optimized out>, thd=<optimized out>, nextp=<optimized out>)
+    at /home/workshop/ShannonBase/sql/sp_instr.cc:1330
+#2  0x0000560eafea1a14 in sp_lex_instr::execute_expression (this=this@entry=0x613000ca1970, thd=thd@entry=0x628000320100, 
+    nextp=nextp@entry=0x7fdd6a844000) at /home/workshop/ShannonBase/sql/sp_instr.cc:375
+#3  0x0000560eafea20cc in sp_lex_instr::reset_lex_and_exec_core (this=this@entry=0x613000ca1970, thd=thd@entry=0x628000320100, 
+    nextp=nextp@entry=0x7fdd6a844000, open_tables=open_tables@entry=true) at /home/workshop/ShannonBase/sql/sp_instr.cc:457
+#4  0x0000560eafea2637 in sp_lex_instr::validate_lex_and_execute_core (this=this@entry=0x613000ca1970, 
+    thd=thd@entry=0x628000320100, nextp=nextp@entry=0x7fdd6a844000, open_tables=open_tables@entry=true)
+    at /home/workshop/ShannonBase/sql/sp_instr.cc:746
+#5  0x0000560eafeaa756 in sp_lex_instr::execute (this=0x613000ca1970, thd=0x628000320100, nextp=0x7fdd6a844000)
+    at /home/workshop/ShannonBase/sql/sp_instr.h:333
+#6  0x0000560eafe84706 in sp_head::execute (this=this@entry=0x61d0005a8cb0, thd=thd@entry=0x628000320100, 
+    merge_da_on_success=merge_da_on_success@entry=true) at /home/workshop/ShannonBase/sql/sp_head.cc:2233
+#7  0x0000560eafe8678b in sp_head::execute_function (this=<optimized out>, thd=thd@entry=0x628000320100, argp=<optimized out>, 
+    argcount=<optimized out>, return_value_fld=<optimized out>) at /home/workshop/ShannonBase/sql/sp_head.cc:2748
+#8  0x0000560eb097f612 in Item_func_sp::execute_impl (this=this@entry=0x613000ca2cb0, thd=thd@entry=0x628000320100)
+    at /home/workshop/ShannonBase/sql/item_func.cc:8356
+#9  0x0000560eb097f8af in Item_func_sp::execute (this=this@entry=0x613000ca2cb0)
+    at /home/workshop/ShannonBase/sql/item_func.cc:8297
+#10 0x0000560eb097fb75 in Item_func_sp::val_int (this=0x613000ca2cb0) at /home/workshop/ShannonBase/sql/item_func.cc:8211
+#11 0x0000560eb0842b50 in Item::send (this=0x613000ca2cb0, protocol=0x60d0012e6810, buffer=<optimized out>)
+    at /home/workshop/ShannonBase/sql/item.cc:7490
+#12 0x0000560eaff0cb8a in THD::send_result_set_row (this=this@entry=0x628000320100, row_items=...)
+    at /home/workshop/ShannonBase/sql/sql_class.cc:2883
+#13 0x0000560eb0cf872d in Query_result_send::send_data (this=<optimized out>, thd=<optimized out>, items=...)
+    at /home/workshop/ShannonBase/sql/query_result.cc:106
+#14 0x0000560eb03078b5 in Query_expression::ExecuteIteratorQuery (this=this@entry=0x6120003109f0, thd=thd@entry=0x628000320100)
+    at /home/workshop/ShannonBase/sql/sql_union.cc:1785
+#15 0x0000560eb0307c7d in Query_expression::execute (this=this@entry=0x6120003109f0, thd=thd@entry=0x628000320100)
+    at /home/workshop/ShannonBase/sql/sql_union.cc:1823
+#16 0x0000560eb01a816f in Sql_cmd_dml::execute_inner (this=0x60b000182d50, thd=0x628000320100)
+    at /home/workshop/ShannonBase/sql/sql_select.cc:1023
+#17 0x0000560eb01c48a3 in Sql_cmd_dml::execute (this=0x60b000182d50, thd=0x628000320100)
+    at /home/workshop/ShannonBase/sql/sql_select.cc:794
+#18 0x0000560eb00b5495 in mysql_execute_command (thd=thd@entry=0x628000320100, first_level=first_level@entry=true)
+    at /home/workshop/ShannonBase/sql/sql_parse.cc:4797
+#19 0x0000560eb00b8b01 in dispatch_sql_command (thd=0x628000320100, parser_state=parser_state@entry=0x7fdd6a8497a0)
+    at /home/workshop/ShannonBase/sql/sql_parse.cc:5447
+#20 0x0000560eb00bb69b in dispatch_command (thd=thd@entry=0x628000320100, com_data=com_data@entry=0x7fdd6a84ada0, 
+    command=COM_QUERY) at /home/workshop/ShannonBase/sql/sql_parse.cc:2112
+#21 0x0000560eb00bee25 in do_command (thd=thd@entry=0x628000320100) at /home/workshop/ShannonBase/sql/sql_parse.cc:1459
+#22 0x0000560eb04a018b in handle_connection (arg=arg@entry=0x603000131b00)
+    at /home/workshop/ShannonBase/sql/conn_handler/connection_handler_per_thread.cc:303
+#23 0x0000560eb3eba990 in pfs_spawn_thread (arg=0x614000145060)
+    at /home/workshop/ShannonBase/storage/perfschema/pfs.cc:3043
+#24 0x00007fdda7c94ac3 in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:442
+#25 0x00007fdda7d26850 in clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:81
+```
 # 8 Run MTRs
 MySQL test cases are used to make sure your features dont brake the others correctness.
 ```
