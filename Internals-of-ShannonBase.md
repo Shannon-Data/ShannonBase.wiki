@@ -1730,7 +1730,7 @@ mysql> select js_pow(4,5);
 1 row in set (0.04 sec)
 ```
 
-$$ 7.4 Internal implementation
+## 7.4 Internal implementation
 In this part, we will give explanation that what works have been added to support this feature. The syntax, first of all, is supported.
 In `sql_yacc.yy` and `lex.h`, a new keyword, called `JAVASCRIPT_SYM `, was added.
 ![image](https://github.com/user-attachments/assets/d892cef7-479b-4f0e-beab-6dd366a3b568)
