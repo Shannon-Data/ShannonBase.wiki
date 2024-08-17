@@ -1665,7 +1665,7 @@ int table_rpd_column_id::read_row_values(TABLE *table,
 
 # 7 Javascript Stored Procedure
 ## 7.1 Overview
-avaScript for Shannonbase MySQL is a new feature available. It allows users to write JavaScript stored functions in the server that are executed via JerryScript, which is a lightweight javascript engine. The JavaScript functions can manipulate existing MySQL data irrespective of the underlying storage engine (or rapid engine), i.e., InnoDB, all work transparently.
+javaScript for Shannonbase MySQL is a new feature available. It allows users to write JavaScript stored functions in the server that are executed via JerryScript, which is a lightweight javascript engine. The JavaScript functions can manipulate existing MySQL data irrespective of the underlying storage engine (or rapid engine), i.e., InnoDB, all work transparently.
 
 Users can now re-organize applications and move the data-intensive complex operations closer to their data, this reduces the cloud egress cost and the effort required to maintain data pipelines. In addition, it improves end-to-end application performance and security by eliminating the need for client-server data movement.
 
@@ -1729,8 +1729,71 @@ mysql> select js_pow(4,5);
 +-------------+
 1 row in set (0.04 sec)
 ```
+## 7.4 Binlog
+Create function is one of DDL statement. If we turn on the binlog, the `create function` statement should be recorded in, and it will be replayed on replica. Now, let's checkout whether the binlog was wrotten down or not. 
 
-## 7.4 Internal implementation
+By running `show binlog events` command, the results were listed as following, and from the shown results, we drew the conclusion that `create function` statement generated the binlog.
+```
+mysql> show binlog events in 'binlog.000005' \G
+*************************** 1. row ***************************
+   Log_name: binlog.000005
+        Pos: 4
+ Event_type: Format_desc
+  Server_id: 1
+End_log_pos: 126
+       Info: Server ver: 8.1.0-debug-asan, Binlog ver: 4
+*************************** 2. row ***************************
+   Log_name: binlog.000005
+        Pos: 126
+ Event_type: Previous_gtids
+  Server_id: 1
+End_log_pos: 157
+       Info: 
+*************************** 3. row ***************************
+   Log_name: binlog.000005
+        Pos: 157
+ Event_type: Anonymous_Gtid
+  Server_id: 1
+End_log_pos: 236
+       Info: SET @@SESSION.GTID_NEXT= 'ANONYMOUS'
+*************************** 4. row ***************************
+   Log_name: binlog.000005
+        Pos: 236
+ Event_type: Query
+  Server_id: 1
+End_log_pos: 490
+       Info: use `test`; CREATE DEFINER=`root`@`localhost` FUNCTION `myfunc`(x INT) RETURNS int
+    NO SQL
+    LANGUAGE JAVASCRIPT
+AS $$
+       var x;
+       return 2*x;
+     $$ /* xid=5 */
+*************************** 5. row ***************************
+   Log_name: binlog.000005
+        Pos: 490
+ Event_type: Anonymous_Gtid
+  Server_id: 1
+End_log_pos: 569
+       Info: SET @@SESSION.GTID_NEXT= 'ANONYMOUS'
+*************************** 6. row ***************************
+   Log_name: binlog.000005
+        Pos: 569
+ Event_type: Query
+  Server_id: 1
+End_log_pos: 852
+       Info: use `test`; CREATE DEFINER=`root`@`localhost` FUNCTION `js_pow`(arg1 INT, arg2 INT) RETURNS int
+    NO SQL
+    LANGUAGE JAVASCRIPT
+AS $$
+     let x = Math.pow(arg1, arg2);
+     return x;
+    $$ /* xid=15 */
+6 rows in set (0.00 sec)
+
+```
+
+## 7.5 Internal implementation
 In this part, we will give explanation that what works have been added to support this feature. The syntax, first of all, is supported.
 In `sql_yacc.yy` and `lex.h`, a new keyword, called `JAVASCRIPT_SYM `, was added.
 ![image](https://github.com/user-attachments/assets/d892cef7-479b-4f0e-beab-6dd366a3b568)
