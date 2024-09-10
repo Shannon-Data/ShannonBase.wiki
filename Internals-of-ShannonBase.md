@@ -525,8 +525,8 @@ The new data inserted when we do table scaning, all these the latest data will n
 2: Except the core functions, there must be some system parameters to monitors the load operations， for example, how many data have been loaded? and how many remains, and so on. some parallel related parameters also will be introduced into, such as POD( parallel of degree), etc. Therefore, some system parameters will be introduced.
 
 #### 2.3.2 Column Data Format
-Each column is organized as a file, when it flushes to disk. The format of columns in memory is also called as IMCU(In-memory column unit). An IMCU consisted by CUs(Column Unit), A CU has two parts: (1) Header, Meta Information; (2) Data; Data also can be divided into a bunch of chunks. 
-![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/a0292f88-bfba-4b97-8b40-93a1463d3bf8)
+Each column is organized as a file, when it flushes to disk. The format of columns in memory is also called as IMCU(In-memory column unit). An IMCU consisted by CUs(Column Unit), A CU has two parts: (1) Header, Meta Information; (2) Data; Data also can be divided into a bunch of chunks. Each chunk has 122880 rows data, which is same as DuckDB's. And, the column of `DB_TR_ID`is used to track which transaction modify this row data(cu datas) to implement the multi-version. 
+![image](https://github.com/user-attachments/assets/636e7e30-04fc-4e5d-bf96-2c9183fa59d2)
 ![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/7f13e34c-2a31-4cbe-bb84-6da8608e78cb)
 
 All chunks are linked. The address of the first chunk can be found from Cu's header, and also contains the address of the next chunk.
@@ -537,29 +537,10 @@ When a new data in, it stores it in order. Insert sort can be used to make it or
 But it data is in compressed format, at this situation, we need a new algorithm to find the data in compresssed data.
 
 Now, we go to deeper. Giving out the more specific details of the data. Here, we notice that every data we write into CU should a tansaction id attached to it to mark which transaction it belongs.
-![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/578dc161-60b6-448f-8182-bbacd6522ab2)
+![image](https://github.com/user-attachments/assets/76fbb053-0862-4ba0-8b56-3e89395062ac)
 
 All the variable length data, such as text, string, etc. are encoded into a double tyep in its local dictionary. Each one has a `double` typed id when it loaded into rapid.
 
-The length of a record in rapid is aligned to 32.
-```
-constexpr uint8 SHANNON_INFO_BYTE_OFFSET = 0;
-constexpr uint8 SHANNON_INFO_BYTE_LEN = 1;
-constexpr uint8 SHANNON_TRX_ID_BYTE_OFFSET = 1;
-constexpr uint8 SHANNON_TRX_ID_BYTE_LEN = 8;
-constexpr uint8 SHANNON_ROW_ID_BYTE_OFFSET = 9;
-constexpr uint8 SHANNON_ROWID_BYTE_LEN = 8;
-constexpr uint8 SHANNON_SUMPTR_BYTE_OFFSET = 17;
-constexpr uint8 SHANNON_SUMPTR_BYTE_LEN = 4;
-constexpr uint8 SHANNON_DATA_BYTE_OFFSET = 21;
-constexpr uint8 SHANNON_DATA_BYTE_LEN = 8;
-constexpr uint8 SHANNON_ROW_TOTAL_LEN_UNALIGN =
-    SHANNON_INFO_BYTE_LEN + SHANNON_TRX_ID_BYTE_LEN + SHANNON_ROWID_BYTE_LEN +
-    SHANNON_SUMPTR_BYTE_LEN + SHANNON_DATA_BYTE_LEN;
-
-constexpr uint8 SHANNON_ROW_TOTAL_LEN =
-    ALIGN_WORD(SHANNON_ROW_TOTAL_LEN_UNALIGN, 8);
-```
 
 - Imcs
 
