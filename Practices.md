@@ -132,6 +132,63 @@ then do query, it will use rapid to do query.
   select * from NATION;
 ```
 
+# 4: Using master-replica
+Takes the following steps to build up ShannonBase master-replica.
 
+## 1. Prepare the Master Instance
+Enable Binary Logging on the master server:
 
+Edit the MySQL configuration file (/etc/my.cnf or /etc/mysql/my.cnf) to add or enable the following options:
+```
+[mysqld]
+log_bin = mysql-bin  # Enable binary logging
+server-id = 1        # Unique server ID for the master[1 is an example]
+binlog_format = ROW  # Use row-based replication
+```
+2. Restart MySQL servito apply the changes.
+
+3. Create a Replication User on the master:
+```
+CREATE USER 'replica_user'@'%' IDENTIFIED BY 'replica_password';
+GRANT REPLICATION SLAVE ON *.* TO 'replica_user'@'%';
+FLUSH PRIVILEGES;
+```
+
+4. Get the Master Log File and Position:
+```
+FLUSH TABLES WITH READ LOCK;
+SHOW MASTER STATUS;
+```
+
+## 2. Configure the Replica Instance
+1. Prepare the Replica Server:
+On the replica server, configure the MySQL configuration file with a unique server ID:
+```
+[mysqld]
+server-id = 2        # Unique server ID for the replica[2 is an example]
+relay_log = relay-bin  # Optional: to enable relay logging
+```
+
+2. Restart Replica Service.
+
+3. Set Up Replication on the replica:
+Run the following SQL on the replica to link it to the master:
+```
+CHANGE MASTER TO
+MASTER_HOST = 'master_ip_address',
+MASTER_USER = 'replica_user',
+MASTER_PASSWORD = 'replica_password',
+MASTER_LOG_FILE = 'mysql-bin.xxxxx',  # Use the file from the master
+MASTER_LOG_POS = xxxxx;               # Use the position from the master
+```
+
+4. Start Replica.
+```
+START SLAVE;
+```
+
+5. Monitor and Maintain Replication.
+```
+SHOW SLAVE STATUS\G
+```
 
