@@ -191,4 +191,33 @@ START SLAVE;
 ```
 SHOW SLAVE STATUS\G
 ```
+If there're some errors, the replica relationship will be broken.
+```
+*************************** 1. row ***************************
+               Slave_IO_State: Waiting for source to send event
+                  Master_Host: localhost
+                  Master_User: replica_user
+                  Master_Port: 3306
+                Connect_Retry: 60
+              Master_Log_File: binlog.000234
+          Read_Master_Log_Pos: 3866
+               Relay_Log_File: relay-bin.000002
+                Relay_Log_Pos: 511
+        Relay_Master_Log_File: binlog.000234
+             Slave_IO_Running: Yes
+            Slave_SQL_Running: No
+              Replicate_Do_DB: 
+          Replicate_Ignore_DB: 
+           Replicate_Do_Table: 
+       Replicate_Ignore_Table: 
+      Replicate_Wild_Do_Table: 
+  Replicate_Wild_Ignore_Table: 
+                   Last_Errno: 1007
+                   Last_Error: Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker 1 failed executing transaction 'ANONYMOUS' at source log binlog.000234, end_log_pos 3266. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any.
+                 Skip_Counter: 0
+          Exec_Master_Log_Pos: 3081
+              Relay_Log_Space: 1500
+              Until_Condition: None
+```
+
 
