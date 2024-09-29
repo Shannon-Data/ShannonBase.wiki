@@ -2,6 +2,7 @@
 # 2 Architecture
 ## 2.1 Before the start
 Shannonbase is an AI/ML empowered open source MySQL HTAP Database. which utilize AI/ML to enhance the AI/ML ability of Shannonbase.
+>A hybrid transaction/analytical processing (HTAP) architecture is best enabled by in-memory computing (IMC) techniques and technologies to enable analytical processing on the same (in memory) data store that is used to perform transaction processing. By removing the latency associated with moving data from operational databases to data warehouses and data marts for analytical processing, this architecture enables real-time analytics and situation awareness on live transaction data as opposed to after-the-fact analysis on stale data. IMC technologies support a single, low-latency-access, in-memory data store capable of processing high volumes of transactions. From Gartner, [HTAP-enabling In-memory Computing Technologies](https://www.gartner.com/en/information-technology/glossary/htap-enabling-memory-computing-technologies)
 
 With these employed features, shannonbase will has autonomous tuning, workloads predicting, auto index choice, index recommendation, selectivity estimation, etc. (ref: a phd dissertation from UC berkeley by [Zongheng Yang](https://www2.eecs.berkeley.edu/Pubs/TechRpts/2022/EECS-2022-194.pdf) and [MySQL heatwave](https://www.oracle.com/a/ocom/docs/mysql-database-service-with-heatwave.pdf).
 
