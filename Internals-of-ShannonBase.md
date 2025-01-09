@@ -1383,7 +1383,7 @@ std::unordered_map<uint64_t, mtr_log_rec> sys_pop_buff;
 ## 5.2 Background Thread
 A new backgroup thread employed to monitor the change propagation buffer. when a new redo log record comes, it will wake up and start to process this redo log by launching a new worker thread to process, then waitting for the result of processing. After that it wil hibernate 200ms or the event comes.
 
-in `populate.cpp`, the implementation of this thread be given. `parse_log_func` is the thread function.
+in `populate.cpp`, the implementation of this thread be given. `parse_log_func_main` is the thread function.
 ```
 static void parse_log_func_main(log_t *log_ptr) {
   // here we have a notifiyer, start pop. ref: https://dev.mysql.com/doc/heatwave/en/mys-hw-change-propagation.html
@@ -1450,6 +1450,38 @@ static void parse_log_func_main(log_t *log_ptr) {
   }
 
   sys_pop_started.store(false, std::memory_order_seq_cst);
+}
+```
+```
+static uint64_t parse_mtr_log_worker(uint64_t start_lsn, const byte *start, const byte *end, size_t sz) {
+  THD *log_pop_thread_thd{nullptr};
+  if (current_thd == nullptr) {
+    my_thread_init();
+    log_pop_thread_thd = create_internal_thd();
+    if (!log_pop_thread_thd) {
+      my_thread_end();
+      return start_lsn;
+    }
+  }
+
+#if !defined(_WIN32)  // here we
+  pthread_setname_np(pthread_self(), "rapid_log_wkr");
+#else
+  SetThreadDescription(GetCurrentThread(), L"rapid_log_wkr");
+#endif
+  LogParser parse_log;
+
+  Rapid_load_context context;
+  auto parsed_bytes = parse_log.parse_redo(&context, const_cast<byte *>(start), const_cast<byte *>(end));
+  ut_a(parsed_bytes == sz);
+
+  if (log_pop_thread_thd) {
+    my_thread_end();
+    destroy_internal_thd(log_pop_thread_thd);
+    log_pop_thread_thd = nullptr;
+  }
+
+  return (parsed_bytes == sz) ? start_lsn : 0;
 }
 ```
 
