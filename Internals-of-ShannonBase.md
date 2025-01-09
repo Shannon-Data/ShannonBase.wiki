@@ -1373,51 +1373,82 @@ A backgroud thread will be launched after `alter table xxx secondary_load` state
 If you want to know the status info of rapid engine, you can use `show engine innodb status` to list all informations including rapid engine. Here, we dont split rapid engine status information from innodb's because rapid is a sub-engine of innodb. The innodb engine is primary engine, the rapid is secondary one.
 ![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/a718787d-7885-4849-92ce-cea3b0d94b9e)
 
-## 5.1 Circular buffer.
-![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/dd2efa4e-8f33-4e0c-8cc9-d84c45f6c13d)  
-[pic from wikipedia]
+## 5.1 Change Propagation Buffer.
 
-we incorporate a ring buffer to store the new comming innodb redo logs. It's lock free circular buffer. For more information about ring buffer,pls refer to related materials.
+we incorporate a unordered_map to store the new comming innodb redo log records with its start lsn.
+```
+std::unordered_map<uint64_t, mtr_log_rec> sys_pop_buff;
+```
 
 ## 5.2 Background Thread
-A new backgroup thread employed to monitor the ring buffer. when a new redo log come, it will be waked up and start to process this redo log. After that it wil hibernate until another new redo log comes.
+A new backgroup thread employed to monitor the change propagation buffer. when a new redo log record comes, it will wake up and start to process this redo log by launching a new worker thread to process, then waitting for the result of processing. After that it wil hibernate 200ms or the event comes.
 
 in `populate.cpp`, the implementation of this thread be given. `parse_log_func` is the thread function.
 ```
-static void parse_log_func (log_t *log_ptr) {
-  std::unique_ptr<THD> log_pop_thread_thd {nullptr};
-  if (current_thd == nullptr) {
-    log_pop_thread_thd.reset(create_internal_thd());
-    ut_ad(current_thd == log_pop_thread_thd.get());
-  }
-  
-  os_event_reset(log_ptr->rapid_events[0]);
-   //here we have a notifiyer, when checkpoint_lsn/flushed_lsn > rapid_lsn to start pop
-  while (sys_pop_started.load(std::memory_order_seq_cst)) {
+static void parse_log_func_main(log_t *log_ptr) {
+  // here we have a notifiyer, start pop. ref: https://dev.mysql.com/doc/heatwave/en/mys-hw-change-propagation.html
+  while (srv_shutdown_state.load(std::memory_order_acquire) == SRV_SHUTDOWN_NONE &&
+         sys_pop_started.load(std::memory_order_acquire)) {
     auto stop_condition = [&](bool wait) {
-      if (sys_population_buffer->readAvailable()) {
+      if (sys_pop_data_sz.load(std::memory_order_acquire) >= SHANNON_POPULATION_HRESHOLD_SIZE) {
         return true;
       }
-      if (wait) { //do somthing in waiting
+
+      if (unlikely(wait)) {
+        os_event_set(log_sys->rapid_events[0]);
+        return true;
       }
       return false;
     };
 
-    os_event_wait_for(log_ptr->rapid_events[0], MAX_LOG_POP_SPIN_COUNT,
-                      std::chrono::microseconds{100}, stop_condition);
+    // waiting until the 200ms reached or the incomming data in buffer more than 64MB.
+    os_event_wait_for(log_ptr->rapid_events[0], MAX_LOG_POP_SPINS, std::chrono::microseconds{MAX_WAIT_TIMEOUT},
+                      stop_condition);
+    os_event_reset(log_sys->rapid_events[0]);
+
+    // thread stopped.
+    if (unlikely(!sys_pop_started.load(std::memory_order_acquire))) break;
+
+    // pop buffer is empty, then re-check the condtion.
+    if (likely(sys_pop_buff.empty())) continue;
+
+    // we only use a half of threads to do propagation.
+    std::vector<std::future<uint64_t>> results;
+    size_t thread_num = std::thread::hardware_concurrency() / 2;
+    thread_num = (thread_num > sys_pop_buff.size()) ? sys_pop_buff.size() : thread_num;
+    auto curr_iter = sys_pop_buff.begin();
+    for (size_t counter = 0; counter < thread_num; counter++) {
+      mutex_enter(&log_sys->rapid_populator_mutex);
+      byte *from_ptr = curr_iter->second.data.get();
+      auto size = curr_iter->second.size;
+
+      // using std thread, not IB_thread, ib_thread has not interface to thread func ret.
+      results.emplace_back(
+          std::async(std::launch::async, parse_mtr_log_worker, curr_iter->first, from_ptr, from_ptr + size, size));
+      curr_iter++;
+      mutex_exit(&log_sys->rapid_populator_mutex);
+    }
+
+    for (auto &res : results) {  // gets the result from worker thread.
+      auto ret_lsn = res.get();
+      if (!ret_lsn) {  // propagation failure occure.
+        std::stringstream error_message;
+        error_message << "Propagation thread occur errors, it makes loaded data to be stale"
+                      << ". Please unload loaded tables, and then load tables again manually.";
+        push_warning(current_thd, Sql_condition::SL_WARNING, errno, error_message.str().c_str());
+      }
+
+      mutex_enter(&log_sys->rapid_populator_mutex);
+      auto iter = sys_pop_buff.find(ret_lsn);
+      ut_a(iter != sys_pop_buff.end());
+      sys_pop_data_sz.fetch_sub(iter->second.size);
+      sys_pop_buff.erase(ret_lsn);
+      mutex_exit(&log_sys->rapid_populator_mutex);
+    }
 
     sys_rapid_loop_count++;
-    MONITOR_INC(MONITOR_LOG_RAPID_MAIN_LOOPS);
+  }
 
-    auto size = sys_population_buffer->readAvailable();
-    byte* from_ptr = sys_population_buffer->peek();
-    LogParser parse_log;
-    uint parsed_bytes = parse_log.parse_redo(from_ptr, from_ptr + size);
-    sys_population_buffer->remove(parsed_bytes);
-  } //wile(pop_started)
-
-  destroy_internal_thd(current_thd);
-  log_pop_thread_thd.reset(nullptr);
   sys_pop_started.store(false, std::memory_order_seq_cst);
 }
 ```
@@ -1425,19 +1456,44 @@ static void parse_log_func (log_t *log_ptr) {
 in `Populator::start_change_populate_threads`, we start this background thread.
 ```
 void Populator::start_change_populate_threads() {
-  if (!Populator::log_pop_thread_is_active()) {
-    sys_log_rapid_thread =
-      os_thread_create(rapid_populate_thread_key, 0, parse_log_func, log_sys);
+  if (!Populator::log_pop_thread_is_active() && shannon_loaded_tables->size()) {
+    srv_threads.m_change_pop = os_thread_create(rapid_populate_thread_key, 0, parse_log_func_main, log_sys);
     ShannonBase::Populate::sys_pop_started = true;
-    sys_log_rapid_thread.start();
+    srv_threads.m_change_pop.start();
+    assert(log_pop_thread_is_active());
   }
 }
 ```
 To use `end_change_populate_threads` to stop this background thread.
 ```
 void Populator::end_change_populate_threads() {
-  sys_pop_started.store(false, std::memory_order_seq_cst);
+  if (Populator::log_pop_thread_is_active() && shannon_loaded_tables->size()) {
+    sys_pop_started.store(false, std::memory_order_seq_cst);
+    os_event_set(log_sys->rapid_events[0]);
+    srv_threads.m_change_pop.join();
+    sys_rapid_loop_count = 0;
+    ShannonBase::Populate::sys_pop_started = false;
+    assert(log_pop_thread_is_active() == false);
+  }
 }
+```
+The rules of change propagation buffer is as following:
+- Every 200ms.
+
+- When the change propagation buffer reaches its 64MB capacity.
+
+- When data updated by DML operations on the MySQL DB System are read by a subsequent HeatWave query.
+
+And, you can use the statement to check the status of that:
+```
+mysql> SELECT VARIABLE_VALUE
+          FROM performance_schema.global_status
+          WHERE VARIABLE_NAME = 'rapid_change_propagation_status';
++----------------+
+| VARIABLE_VALUE |
++----------------+
+| ON             |
++----------------+
 ```
 
 ## 5.3 Adding the redo logs
