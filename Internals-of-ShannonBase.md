@@ -1595,7 +1595,193 @@ uint LogParser::parse_redo(byte* ptr, byte* end_ptr) {
 
 for more information about the these three functions, pls ref to the source code at: [implementation](https://github.com/Shannon-Data/ShannonBase/blob/main/storage/rapid_engine/populate/log_parser.cpp)
 
-# 6 Performance_schema
+# 6 Intelligent Optimization and Vectorized Execution
+## 6.1 Architectural Overview
+
+Rapid Engine is a high-performance secondary storage engine within the ShannonBase database system, specifically designed for modern hybrid transactional/analytical processing (HTAP) environments. Through innovative intelligent offloading decision mechanisms and deep vectorized execution technology, it delivers exceptional performance for analytical workloads while maintaining full MySQL compatibility.
+
+## 6.2  Decision Mechanism: RapidOptimize
+Intelligent Offloading Decision Flow
+The RapidOptimize function serves as the core decision hub within MySQL's secondary engine framework, implementing a comprehensive three-tier decision process:
+```mermaid
+flowchart TD
+    A[SQL Query Request] --> B[MySQL Optimizer Generates Execution Plan]
+    B --> C{RapidOptimize Decision}
+    
+    subgraph C[Three-Tier Decision System]
+        C1{Engine Enablement Check}
+        C2{Data Freshness Check}
+        C3{Capability Support Check}
+        
+        C1 -- Disabled --> D[Fallback to Primary Engine]
+        C1 -- Enabled --> C2
+        C2 -- High Latency --> D
+        C2 -- Normal Latency --> C3
+        C3 -- Not Supported --> D
+        C3 -- Supported --> E[Execution Plan Rewrite]
+    end
+
+    E --> F[Vectorized Iterator Generation]
+    F --> G[Rapid Engine Execution]
+    G --> H[Result Return]
+    
+    D --> I[Primary Engine Execution]
+    I --> H
+```
+### 6.2.1 Key Technical Implementation
+```
+// Decision Core Code
+static bool RapidOptimize(OptimizeContext *context, THD *thd, LEX *lex) {
+  // Tier 1: Engine Enablement Check
+  if (thd->variables.use_secondary_engine == SECONDARY_ENGINE_OFF) {
+    return true; // Fallback to primary engine
+  }
+
+  // Tier 2: Data Synchronization Check
+  ulonglong too_much_pop_threshold = 
+      static_cast<ulonglong>(SHANNON_TO_MUCH_POP_THRESHOLD_RATIO * rpd_pop_buff_sz_max);
+  if (Populate::sys_pop_buff.size() > SHANNON_POP_BUFF_THRESHOLD_COUNT ||
+      Populate::sys_pop_data_sz > too_much_pop_threshold) {
+    return true; // Data not synchronized, fallback
+  }
+
+  // Tier 3: Execution Plan Rewrite
+  auto root_access_path = lex->unit->root_access_path();
+  JOIN *join = lex->unit->first_query_block()->join;
+  
+  // Deep traversal and execution plan rewrite
+  WalkAndRewriteAccessPaths(root_access_path, join, WalkAccessPathPolicy::ENTIRE_TREE,
+    [&](AccessPath *path, const JOIN *join) -> AccessPath * {
+      return OptimizeAndRewriteAccessPath(context, path, join);
+    });
+
+  // Regenerate vectorized iterators
+  lex->unit->release_root_iterator().reset();
+  auto new_root_iter = PathGenerator::CreateIteratorFromAccessPath(
+      thd, context, lex->unit->root_access_path(), join, true);
+
+  lex->unit->set_root_iterator(new_root_iter);
+  return false; // Use Rapid Engine
+}
+```
+## 6.3 Vectorized Execution System
+
+### 6.3.1 Columnar Storage Architecture
+```
+class ColumnChunk {
+private:
+  std::unique_ptr<uchar[]> m_cols_buffer;        // Column data buffer
+  std::unique_ptr<bit_array_t> m_null_mask;      // Null value bitmap
+  std::atomic<size_t> m_current_size;            // Current data volume
+  size_t m_chunk_size = SHANNON_VECTOR_WIDTH;    // Vectorization width
+  size_t m_field_width;                          // Field width
+  alignas(CACHE_LINE_SIZE) char m_padding;       // Cache line alignment
+
+public:
+  // Vectorized processing interface
+  bool add_batch(const std::vector<std::pair<const uchar *, size_t>> &data_batch,
+                 const std::vector<bool> &null_flags);
+  
+};
+```
+### 6.3.2 Adaptive Vectorized Iterator
+```
+class VectorizedTableScanIterator : public TableRowIterator {
+private:
+  // Performance monitoring metrics
+  struct PerformanceMetrics {
+    std::chrono::nanoseconds avg_batch_time;
+    size_t total_rows;
+    size_t total_batches;
+    double cache_hit_rate;
+  };
+
+  std::vector<ColumnChunk> m_col_chunks;     // Column chunk collection
+  size_t m_optimal_batch_size;               // Optimal batch size
+  size_t m_current_batch_size;               // Current batch size
+  PerformanceMetrics m_metrics;              // Performance metrics
+
+public:
+  int ReadNextBatch() {
+    auto start_time = std::chrono::high_resolution_clock::now();
+    
+    // Batch data reading
+    size_t read_cnt = 0;
+    int result = m_data_table->next_batch(m_batch_size, m_col_chunks, read_cnt);
+    
+    // Performance monitoring and adaptive adjustment
+    UpdatePerformanceMetrics(start_time);
+    AdaptBatchSize();
+    
+    return result;
+  }
+
+  void AdaptBatchSize() {
+    // Dynamic batch size adjustment based on historical performance
+    if (m_metrics.avg_batch_time > 50ms) {
+      m_batch_size = std::max(m_batch_size / 2, SHANNON_VECTOR_WIDTH);
+    } else if (m_metrics.avg_batch_time < 10ms) {
+      m_batch_size = std::min(m_batch_size * 2, m_optimal_batch_size * 4);
+    }
+  }
+};
+```
+
+## 6.4 Execution Plan Rewrite Technology
+### 6.4.1 Conversion Logic
+```AccessPath *OptimizeAndRewriteAccessPath(OptimizeContext *context, AccessPath *path, const JOIN *join) {
+  switch (path->type) {
+    case AccessPath::TABLE_SCAN: {
+      TABLE *table = path->table_scan().table;
+      bool can_vectorized = (table->file->stats.records >= SHANNON_VECTOR_WIDTH);
+      context->can_vectorized = can_vectorized;
+      
+      // Create vectorized table scan path
+      return AccessPathFactory::CreateTableScan(table, nullptr, 
+                                              table->s->is_secondary_engine() && can_vectorized);
+    }
+    
+    case AccessPath::HASH_JOIN: {
+      if (context->can_vectorized) {
+        // Create vectorized hash join
+        return AccessPathFactory::CreateHashJoin(path->hash_join().outer,
+                                               path->hash_join().inner,
+                                               true);
+      }
+      return path; // Keep original
+    }
+    
+    // Conversion logic for other operation types...
+  }
+}
+```
+> Complete Execution Flow
+
+1: Decision Phase
+
+* Query parsing and preliminary optimization
+
+* RapidOptimize three-tier decision making
+
+* Execution plan rewrite approval
+
+2: Preparation Phase
+
+* Vectorized execution plan generation
+
+* Columnar memory allocation
+
+* Iterator initialization
+
+3: Execution Phase
+
+* Batch data reading
+
+* Vectorized processing
+
+* Result assembly and return
+
+# 7 Performance_schema
 In ShannonBase, performance_schema tables're added to store the informmation that Rapid created. Sucha as, the information of loaded tables and fields.
 `rpd_column_id`, `rpd_columns`, `rpd_preload_stats`, `rpd_table_id` and `rpd_tables` are added. 
 
@@ -1648,7 +1834,7 @@ static PFS_engine_table_share *all_shares[] = {
     ...
 ```
 
-## 6.1 Table definition
+## 7.1 Table definition
 First of all, it's to define the table definitions. 
 ```
 Plugin_table table_rpd_column_id::m_table_def(
@@ -1684,7 +1870,7 @@ PFS_engine_table_share table_rpd_column_id::m_share = {
 ```
 The defintions will be executed at bootstrap stage.
 
-## 6.2 Impl the adding and query data
+## 7.2 Impl the adding and query data
 
 ```
 int table_rpd_column_id::make_row(uint index[[maybe_unused]]) {
@@ -1733,13 +1919,13 @@ int table_rpd_column_id::read_row_values(TABLE *table,
 }
 ```
 
-# 7 Javascript Stored Procedure
-## 7.1 Overview
+# 8 Javascript Stored Procedure
+## 8.1 Overview
 javaScript for Shannonbase MySQL is a new feature available. It allows users to write JavaScript stored functions in the server that are executed via JerryScript, which is a lightweight javascript engine. The JavaScript functions can manipulate existing MySQL data irrespective of the underlying storage engine (or rapid engine), i.e., InnoDB, all work transparently.
 
 Users can now re-organize applications and move the data-intensive complex operations closer to their data, this reduces the cloud egress cost and the effort required to maintain data pipelines. In addition, it improves end-to-end application performance and security by eliminating the need for client-server data movement.
 
-## 7.2 Challenges
+## 8.2 Challenges
 Even with rich transaction processing, analytics, and machine learning inside the database, complex and rapidly evolving data-intensive applications still force the user to move large amount of data into the client side of applications. This is done to access the rich procedural programming language eco-system not available inside the database. Enabling the same capability in the database has some practical challenges:
 
 - Limitation of SQL
@@ -1758,7 +1944,7 @@ Adding a new execution engine in the database server means expanding the attack 
 [all above comes from Oracle, rights to it]
 
 
-## 7.3 Usage
+## 8.3 Usage
 The syntax of Javascript stored procedure is same as SQL's. You, also, can use `create function` to create a new javascript stored procedure, using `show create function` to show the content of this SP(stored procedure).  
 ```
  CREATE FUNCTION js_pow(arg1 INT, arg2 INT) 
@@ -1799,7 +1985,7 @@ mysql> select js_pow(4,5);
 +-------------+
 1 row in set (0.04 sec)
 ```
-## 7.4 Binlog
+## 8.4 Binlog
 Create function is one of DDL statement. If we turn on the binlog, the `create function` statement should be recorded in, and it will be replayed on replica. Now, let's checkout whether the binlog was wrotten down or not. 
 
 By running `show binlog events` command, the results were listed as following, and from the shown results, we drew the conclusion that `create function` statement generated the binlog.
@@ -1863,7 +2049,7 @@ AS $$
 
 ```
 
-## 7.5 Internal implementation
+## 8.5 Internal implementation
 In this part, we will give explanation that what works have been added to support this feature. The syntax, first of all, is supported.
 In `sql_yacc.yy` and `lex.h`, a new keyword, called `JAVASCRIPT_SYM `, was added.
 ![image](https://github.com/user-attachments/assets/d892cef7-479b-4f0e-beab-6dd366a3b568)
@@ -2047,7 +2233,7 @@ A typical call stack of calling a stored procedure.
 #24 0x00007fdda7c94ac3 in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:442
 #25 0x00007fdda7d26850 in clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:81
 ```
-# 8 Run MTRs
+# 9 Run MTRs
 MySQL test cases are used to make sure your features dont brake the others correctness.
 ```
 ./mtr --suite=xxx--nowarnings --force --nocheck-testcases --retry=0 [--sanitize] --parallel=5
