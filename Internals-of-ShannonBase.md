@@ -2233,7 +2233,477 @@ A typical call stack of calling a stored procedure.
 #24 0x00007fdda7c94ac3 in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:442
 #25 0x00007fdda7d26850 in clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:81
 ```
-# 9 Run MTRs
+# 9 GenAI
+## 9.1 Embedding
+### 9.1.1 Embedding a Row
+The ML_EMBED_ROW routine uses the specified embedding model to encode the specified text or query into a vector embedding. The routine returns a Vector that contains a numerical representation of the specified text.
+
+- syntax
+```
+mysql> SELECT sys.ML_EMBED_ROW('Text'[, options]);
+
+options: JSON_OBJECT(keyvalue[, keyvalue] ...)
+keyvalue: 
+{
+  'model_id', {'ModelID'}
+  |'truncate', {true|false}
+}
+```
+Following are ML_EMBED_ROW parameters:
+
+Text: specifies the text to encode.
+
+options: specifies optional parameters as key-value pairs in JSON format. It can include the following parameters: all-MiniLM-L12-v2(now available)
+
+```
+mysql> SELECT sys.ML_EMBED_ROW("What is artificial intelligence?", JSON_OBJECT("model_id", "all_minilm_l12_v2")) into @text_embedding;
+```
+- implementation
+We create a new `FUNCTION` named `ML_EMBED_ROW`, which definition listed as below:
+```
+DROP FUNCTION IF EXISTS ml_embed_row;
+
+DELIMITER $$
+
+CREATE DEFINER='mysql.sys'@'localhost' FUNCTION ml_embed_row (
+        in_text TEXT,
+        in_model_option JSON
+    )
+    RETURNS BLOB
+    COMMENT '
+Description
+-----------
+
+The ML_EMBED_ROW routine uses the specified embedding model to encode the specified text or query into a vector embedding. 
+
+Parameters
+-----------
+
+in_text (TEXT):
+  user-defined session variable storing the ML model handle for the duration of the connection.
+in_model_option JSON:
+  specifies optional parameters as key-value pairs in JSON format
+Example
+-----------
+mysql> SELECT sys.ML_EMBED_ROW("What is artificial intelligence?", JSON_OBJECT("model_id", "all_minilm_l12_v2")) into @text_embedding;
+'
+    SQL SECURITY INVOKER
+    DETERMINISTIC
+    CONTAINS SQL
+BEGIN
+
+  DECLARE v_embed_row_res BLOB;
+
+  SELECT ML_MODEL_EMBED_ROW(in_text, in_model_option) INTO v_embed_row_res;
+  RETURN v_embed_row_res;
+END$$
+
+DELIMITER ;
+```
+and A new native function `ML_MODEL_EMBED_ROW` is also created.
+```
+class Item_func_ml_embed_row : public Item_str_func {
+ public:
+  Item_func_ml_embed_row(const POS &pos, PT_item_list *list)
+      : Item_str_func(pos, list) {}
+  const char *func_name() const override { return "ML_EMBED_ROW"; }
+  bool resolve_type(THD *) override;
+  String *val_str(String *str) override;
+  enum Item_result result_type() const override { return STRING_RESULT; }
+ private:
+  String buffer;
+};
+```
+```
+String *Item_func_ml_embed_row::val_str(String *str) {
+  assert(fixed);
+
+  String* res;
+  if (!(res = args[0]->val_str(str))) {
+    return error_str();
+  }
+  if (res->is_empty()) return error_str();
+  std::string input_text(res->ptr(), res->length());
+
+  std::string model_name;
+  Json_wrapper options;
+  if (arg_count == 2) {
+    if (args[1]->val_json(&options)) return error_str();
+  }
+
+  auto embed_row_ptr = std::make_unique<ShannonBase::ML::ML_embedding_row>();
+  auto embeded_res = embed_row_ptr->GenerateEmbedding(input_text, options);
+  if (!embeded_res.size()) {
+    std::string err("embedding text unsuccessfull, pleas check your model");
+    my_error(ER_ML_FAIL, MYF(0), err.c_str());
+    return error_str();
+  }
+
+  uint32 input_dims = embeded_res.size();
+  if (input_dims == UINT32_MAX) {
+    my_error(ER_TO_VECTOR_CONVERSION, MYF(0), embeded_res.size(), embeded_res.data());
+    return error_str();
+  }
+
+  uint32 out_length = input_dims * Field_vector::precision;
+  if (buffer.mem_realloc(out_length)) return error_str();
+
+  memcpy(buffer.ptr(), embeded_res.data(), out_length);
+  buffer.length(out_length);
+  return &buffer;
+}
+```
+### 9.1.2 Embedding a Table
+- Syntax
+The ML_EMBED_TABLE routine runs multiple embedding generations in a batch, in parallel.
+```
+mysql> CALL sys.ML_EMBED_TABLE('InputTableColumn', 'OutputTableColumn'[, options]);
+    
+options: JSON_OBJECT(keyvalue[, keyvalue] ...)
+keyvalue: 
+{
+  'model_id', {'ModelID'}
+  |'truncate', {true|false}
+  |'batch_size', BatchSize
+  |'details_column', 'ErrorDetailsColumnName'
+}
+```
+Following are ML_EMBED_TABLE parameters:
+
+InputTableColumn: specifies the names of the input database, table, and column that contains the text to encode. The InputTableColumn is specified in the following format: DBName.TableName.ColumnName.
+
+The specified input table can be an internal or external table.
+
+The specified input table must already exist, must not be empty, and must have a primary key.
+
+The input column must already exist and must contain text or varchar values.
+
+The input column must not be a part of the primary key and must not have NULL values or empty strings.
+
+There must be no backticks used in the DBName, TableName, or ColumnName and there must be no period used in the DBName or TableName.
+
+OutputTableColumn: specifies the names of the database, table, and column where the generated embeddings are stored. The OutputTableColumn is specified in the following format: DBName.TableName.ColumnName.
+
+The specified output table must be an internal table.
+
+If the specified output table already exists, then it must be the same as the input table. And, the specified output column must not already exist in the input table. A new Vector column is added to the table. External tables are read only. So if input table is an external table, then it cannot be used to store the output.
+
+If the specified output table doesn't exist, then a new table is created. The new output table has key columns which contains the same primary key values as the input table and a VECTOR column that stores the generated embeddings.
+
+There must be no backticks used in the DBName, TableName, or ColumnName and there must be no period used in the DBName or TableName.
+
+options: specifies optional parameters as key-value pairs in JSON format. It can include the following parameters:
+
+model_id: specifies the embedding model to use for encoding the text. Possible values are: all-MiniLM-L12-v2(now available)
+
+truncate: specifies whether to truncate inputs longer than the maximum token size. Default value is true.
+
+batch_size: specifies the batch size for the routine. This parameter is supported for internal tables only. Default value is 1000. Possible values are integer values between 1 and 1000.
+
+details_column: specifies a name for the output table column that is created for adding details of errors encountered for rows that aren't processed successfully by the routine. Ensure that a column by the specified name does not already exist in the table. Default value is details.
+
+- Implementation
+A new procedure created, named `ML_EMBED_TABLE`.
+```
+DROP PROCEDURE IF EXISTS ml_embed_table;
+
+DELIMITER $$
+
+CREATE DEFINER='mysql.sys'@'localhost' PROCEDURE ml_embed_table (
+    IN in_input_table_column VARCHAR(255),
+    IN in_output_table_column VARCHAR(255),
+    IN in_options JSON
+)
+COMMENT '
+Description
+-----------
+The ML_EMBED_TABLE routine uses the specified embedding model to encode text data 
+from an input table column into vector embeddings and stores them in an output table column.
+
+Parameters
+-----------
+in_input_table_column (VARCHAR(255)):
+  Specifies the input database, table, and column in format: DBName.TableName.ColumnName
+  
+in_output_table_column (VARCHAR(255)):
+  Specifies the output database, table, and column in format: DBName.TableName.ColumnName
+
+in_options (JSON):
+  Specifies optional parameters as key-value pairs in JSON format:
+  - model_id: The embedding model to use (required)
+  - truncate: Whether to truncate inputs longer than maximum token size (true|false, default: true)
+  - batch_size: Number of rows to process in each batch (1-1000, default: 1000)
+  - details_column: Name of column to store error details (default: "details")
+
+Example
+-----------
+mysql> CALL sys.ML_EMBED_TABLE(
+    "demo_db.input_table.Input", 
+    "demo_db.output_table.Output",
+    JSON_OBJECT(
+        "model_id", "all_minilm_l12_v2",
+        "batch_size", 500,
+        "truncate", true
+    )
+);
+'
+SQL SECURITY INVOKER
+MODIFIES SQL DATA
+BEGIN
+    DECLARE v_input_db VARCHAR(64);
+    DECLARE v_input_table VARCHAR(64);
+    DECLARE v_input_column VARCHAR(64);
+    DECLARE v_output_db VARCHAR(64);
+    DECLARE v_output_table VARCHAR(64);
+    DECLARE v_output_column VARCHAR(64);
+    DECLARE v_model_id VARCHAR(255);
+    DECLARE v_truncate BOOLEAN DEFAULT TRUE;
+    DECLARE v_batch_size INT DEFAULT 1000;
+    DECLARE v_details_column VARCHAR(64) DEFAULT 'details';
+    DECLARE v_input_same_as_output BOOLEAN DEFAULT FALSE;
+    DECLARE v_table_exists INT DEFAULT 0;
+    DECLARE v_column_exists INT DEFAULT 0;
+    DECLARE v_has_primary_key INT DEFAULT 0;
+    DECLARE v_is_external_table INT DEFAULT 0;
+    DECLARE v_sql TEXT;
+    DECLARE v_error_msg TEXT DEFAULT '';
+    DECLARE v_total_rows INT DEFAULT 0;
+    DECLARE v_processed_rows INT DEFAULT 0;
+    DECLARE v_batch_start INT DEFAULT 0;
+
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        GET DIAGNOSTICS CONDITION 1
+            v_error_msg = MESSAGE_TEXT;
+        RESIGNAL SET MESSAGE_TEXT = v_error_msg;
+    END;
+
+    -- Parse input table column (DBName.TableName.ColumnName)
+    IF CHAR_LENGTH(in_input_table_column) - CHAR_LENGTH(REPLACE(in_input_table_column, '.', '')) != 2 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invalid input table column format. Use DBName.TableName.ColumnName';
+    END IF;
+
+    SET v_input_db = SUBSTRING_INDEX(in_input_table_column, '.', 1);
+    SET v_input_table = SUBSTRING_INDEX(SUBSTRING_INDEX(in_input_table_column, '.', 2), '.', -1);
+    SET v_input_column = SUBSTRING_INDEX(in_input_table_column, '.', -1);
+
+    -- Parse output table column (DBName.TableName.ColumnName)
+    IF CHAR_LENGTH(in_output_table_column) - CHAR_LENGTH(REPLACE(in_output_table_column, '.', '')) != 2 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invalid output table column format. Use DBName.TableName.ColumnName';
+    END IF;
+
+    SET v_output_db = SUBSTRING_INDEX(in_output_table_column, '.', 1);
+    SET v_output_table = SUBSTRING_INDEX(SUBSTRING_INDEX(in_output_table_column, '.', 2), '.', -1);
+    SET v_output_column = SUBSTRING_INDEX(in_output_table_column, '.', -1);
+
+    -- Validate no backticks or periods in names
+    IF v_input_db REGEXP '`|\\..*\\.' OR v_input_table REGEXP '`|\\..*\\.' OR 
+       v_output_db REGEXP '`|\\..*\\.' OR v_output_table REGEXP '`|\\..*\\.' THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Database and table names cannot contain backticks or periods';
+    END IF;
+
+    -- Extract options from JSON
+    IF in_options IS NOT NULL AND JSON_VALID(in_options) THEN
+        SET v_model_id = JSON_UNQUOTE(JSON_EXTRACT(in_options, '$.model_id'));
+        SET v_truncate = COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(in_options, '$.truncate')) AS UNSIGNED), TRUE);
+        SET v_batch_size = COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(in_options, '$.batch_size')) AS UNSIGNED), 1000);
+        SET v_details_column = COALESCE(JSON_UNQUOTE(JSON_EXTRACT(in_options, '$.details_column')), 'details');
+    END IF;
+
+    -- Validate required parameters
+    IF v_model_id IS NULL OR v_model_id = '' THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'model_id is required in options';
+    END IF;
+
+    -- Validate batch_size range
+    IF v_batch_size < 1 OR v_batch_size > 1000 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'batch_size must be between 1 and 1000';
+    END IF;
+
+    -- Check if input table exists
+    SELECT COUNT(*) INTO v_table_exists
+    FROM information_schema.tables 
+    WHERE table_schema = v_input_db AND table_name = v_input_table;
+
+    IF v_table_exists = 0 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Input table does not exist';
+    END IF;
+
+    -- Check if input table has primary key
+    SELECT COUNT(*) INTO v_has_primary_key
+    FROM information_schema.table_constraints 
+    WHERE table_schema = v_input_db 
+    AND table_name = v_input_table 
+    AND constraint_type = 'PRIMARY KEY';
+
+    IF v_has_primary_key = 0 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Input table must have a primary key';
+    END IF;
+
+    -- Check if input column exists and is valid
+    SELECT COUNT(*) INTO v_column_exists
+    FROM information_schema.columns 
+    WHERE table_schema = v_input_db 
+    AND table_name = v_input_table 
+    AND column_name = v_input_column
+    AND data_type IN ('text', 'varchar', 'char');
+
+    IF v_column_exists = 0 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Input column does not exist or is not a text/varchar type';
+    END IF;
+
+    -- Check if input column is part of primary key
+    SELECT COUNT(*) INTO v_column_exists
+    FROM information_schema.key_column_usage k
+    JOIN information_schema.table_constraints t ON k.constraint_name = t.constraint_name
+    WHERE k.table_schema = v_input_db 
+    AND k.table_name = v_input_table 
+    AND k.column_name = v_input_column
+    AND t.constraint_type = 'PRIMARY KEY';
+    
+    IF v_column_exists > 0 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Input column cannot be part of the primary key';
+    END IF;
+
+    -- Check if input table is empty
+    SET @sql = CONCAT('SELECT COUNT(*) FROM `', v_input_db, '`.`', v_input_table, '`');
+    PREPARE stmt FROM @sql;
+    EXECUTE stmt;
+    DEALLOCATE PREPARE stmt;
+
+    -- Check if input and output tables are the same
+    IF v_input_db = v_output_db AND v_input_table = v_output_table THEN
+        SET v_input_same_as_output = TRUE;
+
+        -- Check if output column already exists
+        SELECT COUNT(*) INTO v_column_exists
+        FROM information_schema.columns 
+        WHERE table_schema = v_output_db 
+        AND table_name = v_output_table 
+        AND column_name = v_output_column;
+
+        IF v_column_exists > 0 THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Output column already exists in the table';
+        END IF;
+
+        -- Add vector column to existing table
+        SET v_sql = CONCAT('ALTER TABLE `', v_output_db, '`.`', v_output_table, '` 
+                           ADD COLUMN `', v_output_column, '` VECTOR');
+
+        -- Add details column if specified and doesn't exist
+        SELECT COUNT(*) INTO v_column_exists
+        FROM information_schema.columns 
+        WHERE table_schema = v_output_db 
+        AND table_name = v_output_table 
+        AND column_name = v_details_column;
+
+        IF v_column_exists = 0 THEN
+            SET v_sql = CONCAT(v_sql, ', ADD COLUMN `', v_details_column, '` TEXT');
+        END IF;
+
+        SET @sql = v_sql;
+        PREPARE stmt FROM @sql;
+        EXECUTE stmt;
+        DEALLOCATE PREPARE stmt;
+
+    ELSE
+        -- Create new output table
+        -- First check if output table already exists
+        SELECT COUNT(*) INTO v_table_exists
+        FROM information_schema.tables 
+        WHERE table_schema = v_output_db AND table_name = v_output_table;
+
+        IF v_table_exists > 0 THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Output table already exists';
+        END IF;
+
+        -- Get primary key columns from input table
+        SET v_sql = CONCAT('CREATE TABLE `', v_output_db, '`.`', v_output_table, '` AS 
+                           SELECT ');
+
+        -- Add primary key columns
+        SELECT GROUP_CONCAT(CONCAT('`', column_name, '`') ORDER BY ordinal_position)
+        INTO @pk_columns
+        FROM information_schema.key_column_usage k
+        JOIN information_schema.table_constraints t ON k.constraint_name = t.constraint_name
+        WHERE k.table_schema = v_input_db 
+        AND k.table_name = v_input_table 
+        AND t.constraint_type = 'PRIMARY KEY';
+
+        SET v_sql = CONCAT(v_sql, @pk_columns, ' FROM `', v_input_db, '`.`', v_input_table, '`');
+
+        SET @sql = v_sql;
+        PREPARE stmt FROM @sql;
+        EXECUTE stmt;
+        DEALLOCATE PREPARE stmt;
+
+        -- Add vector column
+        SET v_sql = CONCAT('ALTER TABLE `', v_output_db, '`.`', v_output_table, '` 
+                           ADD COLUMN `', v_output_column, '` VECTOR,
+                           ADD COLUMN `', v_details_column, '` TEXT');
+
+        SET @sql = v_sql;
+        PREPARE stmt FROM @sql;
+        EXECUTE stmt;
+        DEALLOCATE PREPARE stmt;
+
+        -- Create primary key on new table
+        SET v_sql = CONCAT('ALTER TABLE `', v_output_db, '`.`', v_output_table, '` 
+                           ADD PRIMARY KEY (', @pk_columns, ')');
+
+        SET @sql = v_sql;
+        PREPARE stmt FROM @sql;
+        EXECUTE stmt;
+        DEALLOCATE PREPARE stmt;
+    END IF;
+
+    -- Process embeddings in batches using ML_EMBED_ROW
+    IF v_input_same_as_output THEN
+        -- Update same table with embeddings
+        SET v_sql = CONCAT('UPDATE `', v_output_db, '`.`', v_output_table, '` 
+                           SET `', v_output_column, '` = sys.ML_EMBED_ROW(`', v_input_column, '`, 
+                           JSON_OBJECT("model_id", "', v_model_id, '", "truncate", ', v_truncate, ')),
+                           `', v_details_column, '` = 
+                           CASE 
+                               WHEN `', v_input_column, '` IS NULL OR TRIM(`', v_input_column, '`) = "" 
+                               THEN "Empty or null input text"
+                               ELSE NULL 
+                           END
+                           WHERE `', v_input_column, '` IS NOT NULL AND TRIM(`', v_input_column, '`) != ""');
+    ELSE
+        -- Insert data with embeddings into new table
+        SELECT GROUP_CONCAT(CONCAT('s.`', column_name, '`') ORDER BY ordinal_position)
+        INTO @pk_columns_prefixed
+        FROM information_schema.key_column_usage k
+        JOIN information_schema.table_constraints t ON k.constraint_name = t.constraint_name
+        WHERE k.table_schema = v_input_db 
+        AND k.table_name = v_input_table 
+        AND t.constraint_type = 'PRIMARY KEY';
+
+        SET v_sql = CONCAT('INSERT INTO `', v_output_db, '`.`', v_output_table, '` 
+                           SELECT ', @pk_columns, ',
+                           sys.ML_EMBED_ROW(s.`', v_input_column, '`, 
+                           JSON_OBJECT("model_id", "', v_model_id, '", "truncate", ', v_truncate, ')) as `', v_output_column, '`,
+                           CASE 
+                               WHEN s.`', v_input_column, '` IS NULL OR TRIM(s.`', v_input_column, '`) = "" 
+                               THEN "Empty or null input text"
+                               ELSE NULL 
+                           END as `', v_details_column, '`
+                           FROM `', v_input_db, '`.`', v_input_table, '` s
+                           WHERE s.`', v_input_column, '` IS NOT NULL AND TRIM(s.`', v_input_column, '`) != ""');
+    END IF;
+
+    SET @sql = v_sql;
+    PREPARE stmt FROM @sql;
+    EXECUTE stmt;
+    DEALLOCATE PREPARE stmt;
+
+END$$
+
+DELIMITER ;
+```
+
+# 10 Run MTRs
 MySQL test cases are used to make sure your features dont brake the others correctness.
 ```
 ./mtr --suite=xxx--nowarnings --force --nocheck-testcases --retry=0 [--sanitize] --parallel=5
