@@ -1685,6 +1685,211 @@ public:
 };
 ```
 ### 6.3.2 Adaptive Vectorized Iterator
+Modern data workloads are hybrid — they demand OLTP speed and OLAP-scale aggregation within the same SQL engine.
+Traditional MySQL aggregation is fundamentally row-based, optimized for correctness but limited in throughput.
+
+ShannonBase introduces the Vectorized Aggregate Iterator (v1) — a fully compatible, high-performance aggregation engine that processes data in columnar batches using SIMD acceleration and adaptive batch scheduling.
+
+This paper describes the design, architecture, and performance results of the module — part of ShannonBase’s mission to make AI-native, HTAP-ready SQL open and accessible.
+MySQL’s legacy aggregation flow:
+```
+while (source->Read() == 0)
+  aggregate_items();
+```
+
+This per-row model suffers from:
+
+- Excessive function call overhead (Field::val_*)
+
+- Cache inefficiency due to scattered memory access
+
+- Lack of SIMD or parallel execution
+
+- Poor scaling for analytical queries
+
+ShannonBase’s Vectorized Aggregate Iterator solves these issues by:
+
+- Converting row data into columnar batches (ColumnChunk)
+
+- Processing aggregations in vectorized form
+
+- Dynamically adapting batch size to CPU performance
+
+- Preserving 100% MySQL semantics (including rollup & null handling)
+
+```
+RowIterator(Source)
+   ↓
+Batch Loader (ReadRowsIntoCurrentBatch)
+   ↓
+ColumnChunk[]
+   ↓
+SIMD Aggregator (Sum / Count / Min / Max)
+   ↓
+Adaptive Batch Scheduler
+   ↓
+Group Output (rollup aware)
+
+```
+
+Component | Description
+-- | --
+ColumnChunk | Columnar in-memory buffer with typed storage
+VectorizedAggregateIterator | Main execution iterator handling vectorized aggregation
+ColumnChunkOper | SIMD-ready aggregation primitives (Sum, Count, Min, Max)
+Adaptive Batch Controller | Dynamically adjusts batch size based on observed latency
+Fallback Path | Guarantees correctness for non-vectorizable aggregates (e.g., JSON, BLOB, UDFs)
+
+
+ColumnChunk: A lightweight in-memory column buffer representing a single field for a batch.
+```
+class ColumnChunk {
+ public:
+  // ctor
+  ColumnChunk(Field *mysql_fld, size_t size);
+
+  // Destructor (default is fine since we use smart pointers)
+  virtual ~ColumnChunk() = default;
+
+  // Copy ctor operator
+  ColumnChunk(const ColumnChunk &other);
+
+  // Copy assignment operator
+  ColumnChunk &operator=(const ColumnChunk &other);
+
+  // Move constructor
+  ColumnChunk(ColumnChunk &&other) noexcept;
+
+  // Move assignment operator
+  ColumnChunk &operator=(ColumnChunk &&other) noexcept;
+
+  // set the indexth is null.
+  inline void set_null(size_t index) {
+    assert(m_null_mask.get());
+    assert(index < m_chunk_size);
+    ShannonBase::Utils::Util::bit_array_set(m_null_mask.get(), index);
+  }
+
+  // to tell indexth is null or not.
+  inline bool nullable(size_t index) const {
+    assert(m_null_mask.get());
+    assert(index < m_chunk_size);
+    return ShannonBase::Utils::Util::bit_array_get(m_null_mask.get(), index);
+  }
+
+  bool add(uchar *data, size_t length, bool null);
+  bool add_batch(const std::vector<std::pair<const uchar *, size_t>> &data_batch, const std::vector<bool> &null_flags);
+
+  // remove the last row data.
+  inline bool remove() {
+    if (m_current_size.load(std::memory_order_relaxed) == 0) return true;
+    m_current_size.fetch_sub(1, std::memory_order_acq_rel);
+    return true;
+  }
+
+  inline const uchar *data(size_t index) const {
+    assert(index < m_current_size.load(std::memory_order_relaxed));
+    return m_cols_buffer.get() + (index * m_field_width);
+  }
+
+  inline uchar *mutable_data(size_t index) {
+    assert(index < m_current_size.load(std::memory_order_relaxed));
+    return m_cols_buffer.get() + (index * m_field_width);
+  }
+
+  inline bool empty() const { return m_current_size.load(std::memory_order_relaxed) == 0; }
+
+  inline bool full() const { return m_current_size.load(std::memory_order_relaxed) >= m_chunk_size; }
+
+  inline size_t size() const { return m_current_size.load(std::memory_order_relaxed); }
+
+  inline size_t capacity() const { return m_chunk_size; }
+
+  inline size_t width() const { return m_field_width; }
+
+  inline size_t remaining() const { return m_chunk_size - m_current_size.load(std::memory_order_relaxed); }
+
+  inline enum_field_types field_type() const { return m_type; }
+
+  inline Field *source_field() const { return m_source_fld; }
+
+  void clear() {
+    m_current_size.store(0, std::memory_order_release);
+
+    if (m_null_mask) {
+      memset(m_null_mask.get()->data, 0x0, m_null_mask.get()->size);
+    }
+
+#ifndef NDEBUG
+    if (m_cols_buffer) {
+      std::memset((void *)m_cols_buffer.get(), 0, m_chunk_size * m_field_width);
+    }
+#endif
+  }
+
+  void resize(size_t new_size) {
+    assert(new_size <= m_chunk_size);
+    m_current_size.store(new_size, std::memory_order_release);
+  }
+
+  bool reserve(size_t additional_space) {
+    size_t current = m_current_size.load(std::memory_order_relaxed);
+    return (current + additional_space) <= m_chunk_size;
+  }
+
+  size_t compact();
+
+  struct MemoryUsage {
+    size_t data_buffer_bytes;
+    size_t null_mask_bytes;
+    size_t total_bytes;
+    double utilization_ratio;
+  };
+
+  MemoryUsage get_memory_usage() const {
+    MemoryUsage usage{};
+    usage.data_buffer_bytes = m_chunk_size * m_field_width;
+    usage.null_mask_bytes = (m_chunk_size + 7) / 8;
+    usage.total_bytes = usage.data_buffer_bytes + usage.null_mask_bytes + sizeof(*this);
+
+    size_t current = m_current_size.load(std::memory_order_relaxed);
+    usage.utilization_ratio = m_chunk_size > 0 ? static_cast<double>(current) / m_chunk_size : 0.0;
+
+    return usage;
+  }
+
+  inline ShannonBase::bit_array_t *get_null_mask() const { return m_null_mask.get(); }
+
+ private:
+  inline void initialize_buffers();
+
+  void copy_from(const ColumnChunk &other);
+
+  void swap(ColumnChunk &other);
+
+ private:
+  // source field.
+  Field *m_source_fld;
+
+  // data type in mysql.
+  enum_field_types m_type{MYSQL_TYPE_NULL};
+
+  size_t m_field_width{0};
+
+  // current rows number of this chunk.
+  std::atomic<size_t> m_current_size{0};
+
+  // VECTOR_WIDTH
+  size_t m_chunk_size{0};
+
+  // to keep the every column data in VECTOR_WIDTH count. the order is same with field order.
+  std::unique_ptr<uchar[]> m_cols_buffer{nullptr};
+
+  // null bitmap of all data in this Column Chunk.
+  std::unique_ptr<ShannonBase::bit_array_t> m_null_mask{nullptr};
+};
+```
+
 ```
 class VectorizedTableScanIterator : public TableRowIterator {
 private:
@@ -1724,6 +1929,141 @@ public:
       m_batch_size = std::min(m_batch_size * 2, m_optimal_batch_size * 4);
     }
   }
+};
+
+class VectorizedAggregateIterator final : public RowIterator {
+ public:
+  VectorizedAggregateIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source, JOIN *join,
+                              pack_rows::TableCollection tables, bool rollup, double expected_rows = 0.0);
+
+  ~VectorizedAggregateIterator() override = default;
+
+  bool Init() override;
+  int Read() override;
+  void SetNullRowFlag(bool is_null_row) override;
+  void StartPSIBatchMode() override;
+  void EndPSIBatchModeIfStarted() override;
+  void UnlockRow() override;
+
+  // Performance monitoring
+  struct VectorizationStats {
+    size_t total_batches_processed{0};
+    size_t total_rows_vectorized{0};
+    size_t traditional_fallbacks{0};
+    double avg_batch_processing_time_ms{0.0};
+    double total_vectorized_time_ms{0.0};
+    size_t cache_hits{0};
+    size_t cache_misses{0};
+  };
+
+  const VectorizationStats &GetStats() const { return m_stats; }
+
+ private:
+  // Core members (identical to original AggregateIterator)
+  unique_ptr_destroy_only<RowIterator> m_source;
+  JOIN *m_join;
+  const bool m_rollup;
+  pack_rows::TableCollection m_tables;
+
+  // Keep original state machine
+  enum State {
+    READING_FIRST_ROW,
+    PROCESSING_CURRENT_GROUP,
+    LAST_ROW_STARTED_NEW_GROUP,
+    OUTPUTTING_ROLLUP_ROWS,
+    DONE_OUTPUTTING_ROWS
+  } m_state;
+
+  bool m_seen_eof;
+  table_map m_save_nullinfo;
+
+  int m_last_unchanged_group_item_idx;
+  int m_current_rollup_position;
+  String m_first_row_this_group;
+  String m_first_row_next_group;
+  int m_output_slice;
+
+  // Vectorization infrastructure
+  struct VectorizedGroupProcessor {
+    // Batch storage for current group
+    struct RowBatch {
+      std::vector<ColumnChunk> column_chunks;
+      size_t row_count{0};
+      size_t capacity{0};
+      bool initialized{false};
+
+      void clear() {
+        for (auto &chunk : column_chunks) {
+          chunk.clear();
+        }
+        row_count = 0;
+      }
+
+      bool full() const { return row_count >= capacity; }
+    };
+
+    RowBatch current_batch;
+
+    // Aggregate function analysis
+    struct AggregateInfo {
+      Item_sum *item;
+      Item_sum::Sumfunctype type;
+      Field *source_field;  // Primary field for this aggregate
+      bool vectorizable;
+      size_t field_index;  // Index in column chunks
+    };
+
+    std::vector<AggregateInfo> aggregate_infos;
+    bool can_vectorize_current_group{false};
+    bool analysis_complete{false};
+
+    // Performance state
+    size_t optimal_batch_size{1024};
+    double recent_processing_times[10]{0.0};
+    size_t time_index{0};
+
+    void reset() {
+      current_batch.clear();
+      can_vectorize_current_group = false;
+    }
+  };
+
+  VectorizedGroupProcessor m_vectorizer;
+  VectorizationStats m_stats;
+
+  // Configuration
+  size_t m_max_batch_size{4096};
+  size_t m_min_batch_size{64};
+  double m_target_batch_time_ms{10.0};
+  bool m_vectorization_enabled{true};
+
+  // Core processing methods
+  void SetRollupLevel(int level);
+  int ProcessCurrentGroupTraditional();
+  int ProcessCurrentGroupVectorized();
+
+  // Vectorization setup and analysis
+  void InitializeVectorization();
+  bool AnalyzeAggregatesForVectorization();
+  void SetupColumnChunks();
+  void UpdateBatchSizeFromPerformance(double processing_time_ms);
+
+  // Batch processing
+  int ReadRowsIntoCurrentBatch();
+  int ProcessVectorizedAggregates();
+  void RestoreFirstRowOfCurrentGroup();
+  void RestoreRowFromBatch(size_t row_idx, size_t agg_idx);
+
+  // Aggregate type handlers
+  int ProcessCountAggregates(const std::vector<size_t> &count_indices);
+  int ProcessSumAggregates(const std::vector<size_t> &sum_indices);
+  int ProcessMinMaxAggregates(const std::vector<size_t> &minmax_indices);
+  int ProcessAvgAggregates(const std::vector<size_t> &avg_indices);
+
+  // Utility methods
+  bool IsSimpleAggregate(Item_sum *item) const;
+  Field *GetPrimaryFieldForAggregate(Item_sum *item) const;
+  void LogPerformanceMetrics();
 };
 ```
 
