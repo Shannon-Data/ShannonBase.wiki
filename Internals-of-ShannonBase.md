@@ -1,30 +1,63 @@
 # 1 Overview
+
+ShannonBase is an AI/ML-empowered, open-source MySQL HTAP database. It uses AI/ML to
+enhance its own analytical and autonomous capabilities, and ships a product-level
+GenAI agent on top of the same server.
+
+This page describes the server internals as implemented **on `main` for the v0.1.0
+release (baseline MySQL 8.4.11 LTS, 2026-11-16)**. Older revisions of this page
+described the prototype IMCS (`Cu`/`Chunk`/redo-log parsing); those classes no longer
+exist. The current engine is organised around `Imcs` → `RpdTable`/`Table`/`PartTable`
+→ `Imcu` → `CU`, with batch (vectorized) execution, morsel-parallel workers, native
+columnar checkpoints, and binlog-based change propagation.
+
+Main components:
+
+| Area | Location | Purpose |
+| --- | --- | --- |
+| IMCS storage | `storage/rapid_engine/imcs/` | In-memory column store: tables, IMCUs, CUs, ART indexes, predicates, statistics, memory workers |
+| Handler | `storage/rapid_engine/handler/` | `ha_rapid` / `ha_rapidpart`, secondary-engine registration, SQL-layer hooks |
+| Optimizer | `storage/rapid_engine/optimizer/`, `cost/` | Plan IR, rewrite rules, costing, path → iterator generation |
+| Executor | `storage/rapid_engine/executor/` | Batch iterators, morsel parallel execution |
+| Propagation | `storage/rapid_engine/populate/`, `service/` | `CAPTURE` notifications and `COMMITTED_BINLOG` decoding |
+| Recovery | `storage/rapid_engine/recovery/`, `imcs/table0persistence.*` | Native checkpoints, manifest, binlog replay |
+| Resources | `storage/rapid_engine/resource_management/` | Query/operator memory grants, worker governor, I/O scheduler |
+| ML / GenAI | `ml/` | Training, inference, embeddings, generation, RAG, NL2SQL |
+| Autopilot | `storage/rapid_engine/autopilot/` | Self-load / self-unload policy, table importance |
+| Observability | `storage/rapid_engine/monitor/`, `storage/perfschema/table_rpd_*` | Status variables, telemetry metrics, `performance_schema.rpd_*` |
+
 # 2 Architecture
+
 ## 2.1 Before the start
-Shannonbase is an AI/ML empowered open source MySQL HTAP Database. which utilize AI/ML to enhance the AI/ML ability of Shannonbase.
->A hybrid transaction/analytical processing (HTAP) architecture is best enabled by in-memory computing (IMC) techniques and technologies to enable analytical processing on the same (in memory) data store that is used to perform transaction processing. By removing the latency associated with moving data from operational databases to data warehouses and data marts for analytical processing, this architecture enables real-time analytics and situation awareness on live transaction data as opposed to after-the-fact analysis on stale data. IMC technologies support a single, low-latency-access, in-memory data store capable of processing high volumes of transactions. From Gartner, [HTAP-enabling In-memory Computing Technologies](https://www.gartner.com/en/information-technology/glossary/htap-enabling-memory-computing-technologies)
 
-With these employed features, shannonbase will has autonomous tuning, workloads predicting, auto index choice, index recommendation, selectivity estimation, etc. (ref: a phd dissertation from UC berkeley by [Zongheng Yang](https://www2.eecs.berkeley.edu/Pubs/TechRpts/2022/EECS-2022-194.pdf) and [MySQL heatwave](https://www.oracle.com/a/ocom/docs/mysql-database-service-with-heatwave.pdf).
+Shannonbase is an AI/ML empowered open source MySQL HTAP Database, which utilizes
+AI/ML to enhance the AI/ML ability of Shannonbase.
 
-In order to support analytical processing in mysql, shannonbase incorporate a secondary engine, which is an in-memory column engine to process analytical workloads. The secondary engine is new feature, which is introduced in MySQL 8.x, it provides an interface to support multi-model, heterogeneous database. It synchronize the data from primary engine(InnoDB) to secondary engine(Rapid).
+> A hybrid transaction/analytical processing (HTAP) architecture is best enabled
+> by in-memory computing (IMC) techniques and technologies to enable analytical
+> processing on the same (in memory) data store that is used to perform transaction
+> processing. By removing the latency associated with moving data from operational
+> databases to data warehouses and data marts for analytical processing, this
+> architecture enables real-time analytics and situation awareness on live transaction
+> data as opposed to after-the-fact analysis on stale data. IMC technologies
+> support a single, low-latency-access, in-memory data store capable of processing
+> high volumes of transactions.
+>
+> From Gartner, [HTAP-enabling In-memory Computing Technologies](https://www.gartner.com/en/information-technology/glossary/htap-enabling-memory-computing-technologies)
 
-Now, our in-memory column sotre, also called Rapid.
+With these employed features, shannonbase will has autonomous tuning, workloads
+predicting, auto index choice, index recommendation, selectivity estimation,
+etc. (ref: a phd dissertation from UC berkeley by [Zongheng Yang](https://www2.eecs.berkeley.edu/Pubs/TechRpts/2022/EECS-2022-194.pdf) and [MySQL heatwave](https://www.oracle.com/a/ocom/docs/mysql-database-service-with-heatwave.pdf)).
 
-It will be based on MySQL 8.4. It aims to achieve at least x times higher query performance on TPC-H than that of xxx, with a more concise architecture and a query optimizer that can intelligently offload query workloads to corresponding storage engines.
+In order to support analytical processing in mysql, shannonbase incorporates a
+secondary engine, which is an in-memory column engine to process analytical
+workloads. The secondary engine is a MySQL 8.x feature: it provides an interface
+to support multi-model, heterogeneous databases, and it synchronizes data from the
+primary engine (InnoDB) to the secondary engine (Rapid).
 
-The design philosophy of ShannonBase Rapid is modularity and performance-cost balance. The following outlines the new features that will be implemented in ShannonBase. To learn details about each feature, see the relevant chapter.
+Our in-memory column store is called **Rapid**.
 
-ShannonBase Rapid will still be an open source project, which is a counterpart of close source service, MySQL Heatwave.
-
-At first, an in-memory column store (IMCS) will be used. Secondly, a cost-based query engine will be developed to automatically offload transactional and analytics workloads. Thirdly, ShannonBase Rapid will provide a vectorized execution engine and support massive parallel processing. In this way, the execution performance of ShannonBase Rapid will be at least xxx times as that of xxx.
-
-ShannonBase will load the data into memory from InnoDB to Rapid, just the same as MySQL Heatwave does.
-
-’‘’MySQL Analytics is an in-memory processing engine, data is only persisted in MySQL InnoDB storage engine.‘’‘
-
-This sentence functions as the basic rule and guideline for us when implementation ShannonBase Rapid. This design document introduces the main changes that will be achieved and gives you an overview of architecture of ShannonBase.
-
-The main design goals of ShannonBase will include:
+Rapid is based on MySQL 8.4 (currently 8.4.11 LTS). Its design goals are:
 
 - Large Scale.
 - Real Time.
@@ -34,1970 +67,1480 @@ The main design goals of ShannonBase will include:
 - Single System Interface.
 - Workload Isolation.
 
+The design philosophy of ShannonBase Rapid is modularity and performance-cost
+balance. Data lives only in InnoDB; Rapid is a memory-resident, columnar
+representation that is *always* reconstructible from InnoDB plus the MySQL binlog.
+That rule — “MySQL Analytics is an in-memory processing engine, data is only
+persisted in MySQL InnoDB storage engine” — is the guideline the whole
+implementation follows. Columnar checkpoints are a fast-restart cache, never the
+system of record.
+
 ## 2.2 Overview of ShannonBase Rapid
-ShannonBase is an integrated HTAP database that adopts hybrid row-column store and in-memory computing. It is fully compatible with MySQL version 8.x.
 
-The architecture overview of ShannonBase
-![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/8a3c05d0-6231-4c03-b5d5-2405a076e03d)
+ShannonBase is an integrated HTAP database that adopts hybrid row-column store
+and in-memory computing. It is fully compatible with MySQL version 8.4.
 
-In ShannonBase, it provides the secondary engine which can intelligently route the TP workloads to the primary engine(InnonDB) and routes the AP workloads to secondary engine(Rapid), all these operations are based on the workload type.
-![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/a4d8aa90-dbda-4180-bfb2-9129b68cbd96)
+In ShannonBase, the secondary engine intelligently routes TP workloads to the
+primary engine (InnoDB) and AP workloads to the secondary engine (Rapid); all these
+operations are based on the workload type.
 
-##  2.3 Query Engine
-After all new SQL syntaxes are enabled, the server will understand all the SQL statements. When the server receives an SQL statement, the SQL string will create some SQL classes, such as PT_create_table_stmt after lexical processing and grammatical processing. We will not discuss how distributed query plans in MPP are generated in this document. Instead, we focus on ONE NODE and try to explain what happens in ONE node when processing an SQL statement.
+The engine is layered as follows:
 
-In MySQL 8.x, when the cost of a query plan on the primary engine is greater than the threshold defined by the new system variable (secondary_engine_cost_threshold), the query optimization engine will offload this workload to the secondary engine, ensuring optimal processing efficiency.
-
-At the last phase of query optimization, The query engine will add optimize_secondary_engine to determine to which engine will the workload route for execution by performing the following three steps:
-
-Use the original processing way: unit->optimize().
-
-Estimate the cost spent by each engine to process the query: current_query_cost and accumulate_current_query_cost.
-
-If current_query_cost is greater than secondary_engine_cost_threshold, forward the workload to optimize_secondary_engine.
 ```
-if (current_query_cost < variables.secondary_engine_cost_threshold) 
-    return false; 
-optimize_secondary_engine;
+SQL layer
+  parser / optimizer / executor (MySQL 8.4)
+  secondary engine hooks:
+    PrepareSecondaryEngine
+    SecondaryEnginePrePrepareHook   (ML offload router)
+    optimize_secondary_engine       (RapidOptimize)
+    compare_secondary_engine_cost   (cost model)
+        │  AccessPath + RowIterator
+        ▼
+Executor
+  batch iterators, morsel workers, SIMD kernels
+        │  RapidCursor / batched reads
+        ▼
+IMCS
+  Imcs → RpdTable/Table/PartTable → Imcu → CU
+  ART index · storage index · column statistics
+        │
+        ├─ CAPTURE / binlog        (populate/)
+        ├─ native checkpoints      (recovery/)
+        ├─ resource management     (res_mgmt/WorkGovernor)
+        └─ autopilot               (self-load)
 ```
-In future, after ShannonBase achieves MPP, the way that ShannonBase processes SQL statements will be different from centralized systems. A distributed query plan will be generated after query optimization is completed.
+
+## 2.3 Query Engine
+
+When the server receives an SQL statement, it creates parse-tree classes such as
+`PT_create_table_stmt` after lexical and grammatical processing. This section
+focuses on one node and explains what happens to a `SELECT` in that node.
+
+MySQL 8.x defines a secondary-engine interface on `handlerton`. ShannonBase
+registers the Rapid hton (`rapid_hton_name = "Rapid"`, `rapidpart_hton_name =
+"RapidPart"`) and implements the hooks:
+
+| Hook | ShannonBase function | Purpose |
+| --- | --- | --- |
+| `prepare_secondary_engine` | `PrepareSecondaryEngine` | Hard preconditions, ML offload routing, resource admission |
+| `optimize_secondary_engine` | `OptimizeSecondaryEngine` → `RapidOptimize` | Build and install a Rapid plan |
+| `compare_secondary_engine_cost` | `CompareJoinCost` | Rapid cost estimation during join enumeration |
+| statement-level `optimize_secondary_engine()` | `sql/sql_select.cc` | Driver that calls the hton hook |
+
+Before any cost decision, `RapidPrepareEstimateQueryCosts()` rejects statements that
+can never be executed by Rapid. These checks apply even under
+`USE_SECONDARY_ENGINE=FORCED`:
+
+```cpp
+if (thd->variables.use_secondary_engine == SECONDARY_ENGINE_OFF)
+  return reject("use_secondary_engine set to off");
+
+const auto isolation = thd_tx_isolation(thd);
+if (isolation == ISO_READ_UNCOMMITTED || isolation == ISO_SERIALIZABLE)
+  return reject("Rapid MVCC offload supports READ COMMITTED and REPEATABLE READ");
+
+if (const char *blocker = table_offload_blocker(lex)) return reject(blocker);
+
+if (thd->variables.use_secondary_engine == SECONDARY_ENGINE_FORCED) return false;
+
+// Non-FORCED: fall back when propagation lags too far behind.
+const auto too_much_pop = static_cast<uint64_t>(
+    SHANNON_TO_MUCH_POP_THRESHOLD_RATIO * shannon_rpd_engine_cfg.pop_buff_sz_max);
+if (Populate::shannon_pop_data_sz > too_much_pop)
+  return reject("too much changes need to populate");
+
+if (ML::Query_arbitrator::check_dict_encoding_projection(thd))
+  return reject("dict encoding, varlen pj size, etc. not supported");
+```
+
+`table_offload_blocker()` reports per-table conditions: a table that failed
+propagation and must be reloaded, a table in an unavailable/stale recovery state, and
+so on. The textual reason is surfaced through `ER_SECONDARY_ENGINE` and through
+`EXPLAIN` extra information (`ha_rapid::explain_extra()`).
 
 ## 2.4 Execution Engine
-As for the execution engine, a vectorized execution engine will be incorporated in ShannonBase. Shannonbase will support parallel query and vectorized execution. A column-based AP system is native to implement a vectorized execution engine. The vectorized engine seems as a standard feature to improve the performance of AP workloads. RDBMS systems such as [ClickHouse](https://www.cockroachlabs.com/blog/how-we-built-a-vectorized-execution-engine/) also use vectorized execution engines.
 
-Two ways are available to achieve vectorized execution as following:
+Rapid executes batch (columnar) pipelines, not row-at-a-time record loops. The
+executor in `storage/rapid_engine/executor/iterators/` implements the standard
+`RowIterator` contract, but every operator that can also serve columnar data
+implements `BatchReadable`:
 
-Use SIMD (single instruction, multiple data) to re-write execution plans.
-Multiple tuples will be fetched in an iteration, rather than a-tuple-an-iteration.
-Use GCC to generate vectorized code.
-Some aggregation functions such as count(), sum(), and avg() can be executed in parallel mode. After a query plan is dispatched on a data node through the management node, the execution engine executes this query plan in parallel and the job is divided into sub-jobs and simultaneously executed through threads. The framework of parallel execution is discussed in issue #xxxx. You can refere to MySQL NDB cluster.
+- `VectorizedTableScanIterator` — sequential scans, ordered index scans, two-phase
+  (“condition columns first, projection later”) scans.
+- `VectorizedFilterIterator` — batch predicate evaluation, encoded (dictionary /
+  bit-packed) fast paths, residual restore.
+- `VectorizedHashJoinIterator` — build/probe in batches, Bloom filter, bounded growth,
+  rehash, spill through `ReadBatch`.
+- `VectorizedNestedLoopIterator` / `BatchNestedLoop` — batched inner replay.
+- `VectorizedAggregateIterator`, `VectorizedTemptableAggregateIterator` — streaming
+  and hash aggregation, rollup, spill.
+- `VectorizedSortIterator`, `VectorizedWindowIterator`, `VectorizedLimitIterator`,
+  `VectorizedStreamIterator`, `VectorizedMaterializeIterator`,
+  `VectorizedRecordIterator` (the SQL row boundary).
 
-MySQL Cluster has a unique parallel query engine. It gives a consistent consolidated transactional view of the entire distributed partitioned dataset. This makes designing and programming scaleable distributed applications straightforward and extremely simple. The developer can completely focus on the application logic and doesn’t need to think about data distribution.
+Two execution modes exist for the same operator tree:
 
-## 2.4 Rapid, A In-Memory Column Store Secondary Engine
+1. **Serial batch pipeline** — the default for any plan that cannot be parallelized.
+2. **Morsel-driven parallel** — eligible scan → filter → hash-join pipelines split
+   physical row ranges into 4096-row claims handed out by `ParallelQueue`; workers
+   are native OS threads with their own internal `THD` and private column buffers.
+   Only the coordinator materializes SQL `Field`/`Item` results after joining all
+   workers.
 
-# 3 Internals
-## 1 ShannonBase In-memory Column Store -Rapid
-### 1.1 Overview
-Taking Oracle IM column store as an example, here, we will to imll our IM column store as Oracle does.
+SIMD kernels live under `utils/SIMD*.h` and are dispatched through an ISA trait
+layer; one compare layer is shared by predicate evaluation and filters.
 
-[Oracle IM](https://docs.oracle.com/en/database/oracle/oracle-database/12.2/inmem/release-changes.html#GUID-4D008B24-963D-49D9-B7B8-FCC94D0112D0)
+## 2.5 Rapid, an In-Memory Column Store Secondary Engine
 
-In order to provide HTAP services, just like MySQL Heatwave, An in memory column store should be incoperated into, which is used to handle the analytical workloads. Any AP workloads will be offloaded to Rapid Engine(In memory column store).
+`ha_rapid` is a `handler` that is **only** usable as a secondary engine. It
+implements the interfaces a secondary engine needs, and it deliberately rejects
+writes:
 
-The architecture of MySQL Heatwave is listed below. (copyright belongs to MySQL)
-
-![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/f128b5ca-6ac0-45e2-ba11-95166ab225dd)
-![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/cb6c28fd-fea5-4a29-94bb-c9c54fd4c7d9)
-
-### 1.2 Secondary engine
-#### 1.2.1 SQL syntaxes
-Firstly, the SQL syntaxes must be defined. All these syntaxes are the basis of all future works. This chapter introduces syntaxes of the following operations:
-
-Create a table with secondary_engine=rapid.
-
-Load data.
-
-Process a query.
-
-Monitor the system status.
-
-To determine which SQL syntaxes to define, we must first figure out why we want to use ShannonBase: Firstly, we want users can port their workloads seamlessly from MySQL Heatwave to ShannonBase. Therefore, we try to adopt all SQL syntax that MySQL Heatwave uses (which is also used in MySQL version 8.1).
-
-In addition, relevant changes will be implemented in the MySQL server layer. Following are examples showing some SQL syntaxes supported by ShannonBase.
-
-Certain SQL grammars must be added in sql/sql_yacc.yy. The following uses the SELECT statement as an example:
-
-```
-select_stmt:
-          query_expression
-          {
-            $$ = NEW_PTN PT_select_stmt($1);
-          }
-        | query_expression locking_clause_list
-          {
-            $$ = NEW_PTN PT_select_stmt(NEW_PTN PT_locking($1, $2),
-                                        nullptr, true);
-          }
-        | query_expression_parens
-          {
-            $$ = NEW_PTN PT_select_stmt($1);
-          }
-        | select_stmt_with_into
-        ;
-```
-After SQL syntaxes are added, new SQL items are created in yacc. These items will be processed in the MySQL server layer during query optimization.
-
-Create a table with secondary_engine=rapid:
-```
-CREATETABLE orders (id INT)SECONDARY_ENGINE= rapid;
-ALTERTABLE orders SECONDARY_ENGINE= rapid;
-```
-Compared with the syntax for creating tables used in StoneDB V1.0, StoneDB V2.0 will support a new keyword SECONDARY_ENGINE that is adopted in MySQL 8.0.
-Original CREATE statement syntax used in MySQL:
-```
-create_table_stmt:
-          CREATE opt_temporary TABLE_SYM opt_if_not_exists table_ident
-          '(' table_element_list ')' opt_create_table_options_etc
-          {
-            $$= NEW_PTN PT_create_table_stmt(YYMEM_ROOT, $2, $4, $5,
-                                             $7,
-                                             $9.opt_create_table_options,
-                                             $9.opt_partitioning,
-                                             $9.on_duplicate,
-                                             $9.opt_query_expression);
-          }
-
-opt_create_table_options_etc:
-          create_table_options
-          opt_create_partitioning_etc
-          {
-            $$= $2;
-            $$.opt_create_table_options= $1;
-          }
-        | opt_create_partitioning_etc
-        ;
-
-create_table_option:
-          ENGINE_SYM opt_equal ident_or_text
-          {
-            $$= NEW_PTN PT_create_table_engine_option(to_lex_cstring($3));
-          }
-        | **SECONDARY_ENGINE_SYM** opt_equal NULL_SYM
-          {
-            $$= NEW_PTN PT_create_table_secondary_engine_option();
-          }
-        | SECONDARY_ENGINE_SYM opt_equal ident_or_text
-          {
-            $$= NEW_PTN PT_create_table_secondary_engine_option(to_lex_cstring($3));
-          }
-```
-From the definition above, SECONDARY_ENGINE_SYM is already defined in create_table_option and also should be in class PT_create_table_stmt. For more information about how SQL syntax support will be designed.
-
-#### 1.2.2 Load Data/Unload Data
-This is a part, which is mainly focusing on how to load data from innodb into in-memory column store. This issue will give all the information about this part.
-
-When the table with secondary engine created. the next step will be loaded data into the secondary engine. After the all the data we need have been loaded, we can do query processing. The load operation perform via using alter table statement with SECONDARY_LOAD option.
-```
-ALTER TABLE tb_name SECONDARY_LOAD.
-```
-```
-/**
-  Represents ALTER TABLE SECONDARY_LOAD/SECONDARY_UNLOAD statements.
-*/
-class Sql_cmd_secondary_load_unload final : public Sql_cmd_common_alter_table {
-};
-
-/**
- * Loads a table from its primary engine into its secondary engine.
- *
- * This call assumes that MDL_SHARED_NO_WRITE/SECLOAD_SCAN_START_MDL lock
- * on the table have been acquired by caller. During its execution it may
- * downgrade this lock to MDL_SHARED_UPGRADEABLE/SECLOAD_PAR_SCAN_MDL.
- *
- * @param thd              Thread handler.
- * @param table            Table in primary storage engine.
- *
- * @return True if error, false otherwise.
- */
-static bool secondary_engine_load_table(THD *thd, const TABLE &table) {
-};
-
-class ha_tianmu_secondary : public handler {
+```cpp
+class ha_rapid : public handler {
  public:
-  ha_tianmu_secondary(handlerton *hton, TABLE_SHARE *table_share);
+  void set_predicate(std::unique_ptr<Imcs::Predicate> predicate);
+  void set_projection(const std::vector<uint32_t> &columns);
+  void set_scan_limit(ha_rows limit, ha_rows offset);
+  void set_storage_index(bool use_storage_index = true);
 
+  int rnd_next_batch(size_t batch_size,
+                     std::pmr::vector<Executor::ColumnChunk> &data, size_t &read_cnt);
+  int rnd_next_projected_batch(size_t capacity, ...);
+  int complete_batch_projection(...);
+  int index_next_batch(size_t batch_size, ..., bool reverse = false);
+  std::unique_ptr<Executor::Morsel::ParallelSource> create_parallel_source(...);
+  ...
  private:
-  int create(const char *, TABLE *, HA_CREATE_INFO *, dd::Table *) override;
-
-  int open(const char *name, int mode, unsigned int test_if_locked,
-           const dd::Table *table_def) override;
-
-  int close() override { return 0; }
-
-  int rnd_init(bool) override { return 0; }
-
-  int rnd_next(unsigned char *) override { return HA_ERR_END_OF_FILE; }
-
-  int rnd_pos(unsigned char *, unsigned char *) override {
+  int create(const char *, TABLE *, HA_CREATE_INFO *, dd::Table *) override {
     return HA_ERR_WRONG_COMMAND;
   }
-
-  int info(unsigned int) override;
-
-  ha_rows records_in_range(unsigned int index, key_range *min_key,
-                           key_range *max_key) override;
-
-  void position(const unsigned char *) override {}
-
-  unsigned long index_flags(unsigned int, unsigned int, bool) const override;
-
-  THR_LOCK_DATA **store_lock(THD *thd, THR_LOCK_DATA **to,
-                             thr_lock_type lock_type) override;
-
-  Table_flags table_flags() const override;
-
-  const char *table_type() const override { return "TIANMU_RAPID"; }
-
-  int load_table(const TABLE &table) override;
-
+  int load_table(const TABLE &table, bool *skip_metadata_update) override;
   int unload_table(const char *db_name, const char *table_name,
                    bool error_if_not_loaded) override;
-
-  THR_LOCK_DATA m_lock;
 };
 ```
-In `sql_table.cc`, the function `Sql_cmd_secondary_load_unload::mysql_secondary_load_or_unload` used to load/unload the data to/from secondary.
-When the operations are done, the meta information of loaded table is stored into `performance_schema.rpd_xxx`. These tables are used to monitor the status of that secondary engine.
-```
-static bool secondary_engine_load_table(THD *thd, const TABLE &table) {
-  ...
-  // Load table from primary into secondary engine and add to change
-  // propagation if that is enabled.
-  if (handler->ha_load_table(table)){
-    my_error(ER_SECONDARY_ENGINE, MYF(0),
-             "secondary storage engine load table failed");
-    return true;
-  }
-  ...
-```
 
-### 1.3 Rapid, In-memory Column Store.
-#### 1.3.1 Overview
-The first step of processing AP workloads is load the basic full data into rapid engine, then rapid will start propagation operation automatically. When a table loaded from innodb to rapid engine, some meta informations will be also loaded into catalog table, such as performance_schema.rpd_column, performance_schema.rpd_column_id, etc. A backgroud thread will be launched when system start, then start to monitor the redo log, when a new DML operation done, this background thread starts to parse the incoming redo log, and apply the changes into IMCS.
+A partitioned table is served by `ha_rapidpart` (`ha_shannon_rapidpart.cc`), which
+opens the parent `PartTable` and lets `RapidCursor::active_table()` point at one
+partition sub-table at a time.
 
-When the load statement was executed, it would peform the load operation. Overall, just like insert into xxx select xxx statement, the system firstly do a table scan via index or full table scan.
+# 3 Internals
 
-1: It scans the target table, usually it is an innodb table. And, here, there is a problem must be clarified at first. That is which data will be visible to operation, and which is not. Therefore, here, we define that only the committed data will be visible to scan operation. In other words, that means we will use auto commited transaction to do table scan. the transaciton will be read committed isolation level.
+## 3.1 IMCS overview
 
-The new data inserted when we do table scaning, all these the latest data will not be seen by the operation, because this would not happen. An exclusive mdl lock is used to protected the new rows are inserted into table when the loading operation is running.
+`Imcs` (`imcs/imcs.h`) is a process-wide singleton holding the loaded tables:
 
-2: Except the core functions, there must be some system parameters to monitors the load operations， for example, how many data have been loaded? and how many remains, and so on. some parallel related parameters also will be introduced into, such as POD( parallel of degree), etc. Therefore, some system parameters will be introduced.
-
-#### 1.3.2 Column Data Format
-Each column is organized as a file, when it flushes to disk. The format of columns in memory is also called as IMCU(In-memory column unit). An IMCU consisted by CUs(Column Unit), A CU has two parts: (1) Header, Meta Information; (2) Data; Data also can be divided into a bunch of chunks. Each chunk has 122880 rows data, which is same as DuckDB's. And, the column of `DB_TR_ID`is used to track which transaction modify this row data(cu datas) to implement the multi-version. 
-![image](https://github.com/user-attachments/assets/636e7e30-04fc-4e5d-bf96-2c9183fa59d2)
-![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/7f13e34c-2a31-4cbe-bb84-6da8608e78cb)
-
-All chunks are linked. The address of the first chunk can be found from Cu's header, and also contains the address of the next chunk.
-A chunk's consist with header and data. Header contains the meta information of this chunk. the data part is where the real data located.
-Gets the first Cu from IMCS. In an IMCS instance header, it has a header, which has a pointer to the address of IMCU.
-
-When a new data in, it stores it in order. Insert sort can be used to make it ordered. It uses binary search to find the data.
-But it data is in compressed format, at this situation, we need a new algorithm to find the data in compresssed data.
-
-Now, we go to deeper. Giving out the more specific details of the data. Here, we notice that every data we write into CU should a tansaction id attached to it to mark which transaction it belongs.
-![image](https://github.com/user-attachments/assets/76fbb053-0862-4ba0-8b56-3e89395062ac)
-
-All the variable length data, such as text, string, etc. are encoded into a double tyep in its local dictionary. Each one has a `double` typed id when it loaded into rapid.
-
-
-- Imcs
-
-Singleton pattern, Only ONE instance in rapid engin. It used to represent an in-memory store instance. we can use it to perform full table scan or index table scan to getting the data from it. It has several CUs, A Cu means a `field` of loaded table. Some Chunks consist A Cu. 
-
-```
+```cpp
 class Imcs : public MemoryObject {
  public:
-  using Cu_map_t = std::unordered_map<std::string, std::unique_ptr<Cu>>;
-  using Imcu_map_t = std::multimap<std::string, std::unique_ptr<Imcu>>;
-  inline static Imcs *get_instance() {
+  inline static Imcs *instance() {
     std::call_once(one, [&] { m_instance = new Imcs(); });
     return m_instance;
   }
-  // initialize the imcs.
-  uint initialize();
-  // deinitialize the imcs.
-  uint deinitialize();
-  // gets initialized flag.
-  inline bool initialized() {
-    return (m_inited == handler::NONE) ? false : true;
-  }
-  // scan oper initialization.
-  uint rnd_init(bool scan);
-  // end of scanning
-  uint rnd_end();
-  // writes a row of a column in.
-  uint write_direct(ShannonBase::RapidContext *context, Field *fields);
-  // reads the data by a rowid into a field.
-  uint read_direct(ShannonBase::RapidContext *context, Field *field);
-  // reads the data by a rowid into buffer.
-  uint read_direct(ShannonBase::RapidContext *context, uchar *buffer);
-  uint read_batch_direct(ShannonBase::RapidContext *context, uchar *buffer);
-  // deletes the data by a rowid
-  uint delete_direct(ShannonBase::RapidContext *context, Field *field);
-  // deletes all the data.
-  uint delete_all_direct(ShannonBase::RapidContext *context);
-  Cu *get_cu(std::string &key);
-  void add_cu(std::string key, std::unique_ptr<Cu> &cu);
-  ha_rows get_rows(TABLE *source_table);
 
+  int create_table_memo(const Rapid_load_context *context, const TABLE *source);
+  int create_parttable_memo(const Rapid_load_context *context, const TABLE *source,
+                            uint64_t load_watermark);
+  int load_table(const Rapid_load_context *context, const TABLE *source);
+  int load_parttable(const Rapid_load_context *context, const TABLE *source);
+  int unload_table(const Rapid_load_context *context, const table_id_t &table_id, ...);
+
+  void finalize_load_statistics(const table_id_t &table_id);
+
+  template <typename Ret = RpdTable *>
+  inline Ret get_rpd_table(const table_id_t &table_id);   // raw or shared_ptr
+  std::shared_ptr<RpdTable> get_rpd_table_by_name(const char *db, const char *tbl);
+  template <typename Func> void for_each_table(Func &&func);
  private:
-  // make ctor and dctor private.
-  Imcs();
-  virtual ~Imcs();
-
-  Imcs(Imcs &&) = delete;
-  Imcs(Imcs &) = delete;
-  Imcs &operator=(const Imcs &) = delete;
-  Imcs &operator=(const Imcs &&) = delete;
-
- private:
-  // imcs instance
-  static Imcs *m_instance;
-  // initialization flag, only once.
-  static std::once_flag one;
-  // cus in this imcs. <db+table+col, cu*>
-  Cu_map_t m_cus;
-  // imcu in this imcs. <db name + table name, imcu*>
-  Imcu_map_t m_imcus;
-  // used to keep all allocated imcus. key string: db_name + table_name.
-  // initialization flag.
-  std::atomic<uint8> m_inited{handler::NONE};
+  std::shared_mutex m_table_mutex;
+  std::unordered_map<table_id_t, std::shared_ptr<RpdTable>> m_rpd_tables;
+  std::unordered_map<table_id_t, std::shared_ptr<RpdTable>> m_rpd_parttables;
 };
 ```
-The class member `m_imcus` is a map, defined as following:  
-```
-std::unordered_map<std::string, std::unique_ptr<Cu>>
-```
-The key is constructed by "db_name" and "table_name".  When writting a row into rapid, every field are writting its own data indepently.
 
-- Cu
+Key properties:
 
-Column Unit, it represent a field of a loaded table. All data of a field is stored into its CU.
-```
-class Cu : public MemoryObject {
+- Tables are keyed by the InnoDB **table id**, not by name, so a `DROP`/re-`CREATE`
+  cannot alias an old in-memory image.
+- `get_rpd_table<std::shared_ptr<RpdTable>>()` exists for background tasks that
+  outlive the current lock scope; the raw-pointer form requires the caller to hold
+  the table metadata lock.
+- `for_each_table()` snapshots the table pointers under the shared lock and invokes
+  the callback *without* holding it, so long-running work cannot block unload.
+- `Imcs` owns a `boost::asio::thread_pool` used by parallel load paths.
+
+Loaders (`load_innodb`, `load_innodb_parallel`, `load_innodbpart`,
+`load_innodbpart_parallel`) are selected by table kind and row-count thresholds
+(`rapid_parallel_load_threshold`, `rapid_parallel_part_load_threshold`). Parallel
+partition loading clones the `ha_innopart` handler per worker, gives each worker its
+own `THD`/`TABLE` sharing the `TABLE_SHARE`, and reads disjoint partition sets.
+
+## 3.2 Table layer: `RpdTable`, `Table`, `PartTable`
+
+`RpdTable` is the abstract table view consumed by the handler, optimizer and
+propagation code. `Table` is a normal table; `PartTable` is a partitioned parent
+whose partitions are themselves `Table` sub-instances.
+
+```cpp
+class RpdTable : public MemoryObject {
  public:
-  using Cu_header = struct alignas(CACHE_LINE_SIZE) Cu_header_t {
-   public:
-    // whether the is not null or not.
-    bool m_nullable{false};
-    // encoding type. pls ref to:
-    // https://dev.mysql.com/doc/heatwave/en/mys-hw-varlen-encoding.html
-    // https://dev.mysql.com/doc/heatwave/en/mys-hw-dictionary-encoding.html
-    Compress::Encoding_type m_encoding_type{Compress::Encoding_type::NONE};
-    // the index of field.
-    uint16 m_field_no{0};
-    // field type of this cu.
-    enum_field_types m_cu_type{MYSQL_TYPE_TINY};
-    // local dictionary.
-    std::unique_ptr<Compress::Dictionary> m_local_dict;
-    // statistics info.
-    std::atomic<double> m_max{0}, m_min{0}, m_middle{0}, m_median{0}, m_avg{0},
-        m_sum{0};
-    std::atomic<uint64> m_rows{0};
+  enum class TYPE : uint8 { UNKONWN = 0, NORAMAL, PARTTABLE };
+  virtual TYPE type() const = 0;
+
+  virtual Result<row_id_t> insert_row(const Rapid_load_context *, uchar *rowdata) = 0;
+  virtual int delete_row(const Rapid_load_context *, row_id_t global_row_id) = 0;
+  virtual size_t delete_rows(const Rapid_load_context *, const std::vector<row_id_t> &) = 0;
+  virtual int update_row(const Rapid_load_context *, row_id_t global_row_id,
+                         const std::unordered_map<uint32, RowBuffer::ColumnValue> &) = 0;
+  virtual row_id_t locate_row(const Rapid_load_context *, uchar *rowdata) = 0;
+
+  virtual std::shared_ptr<Imcu> locate_imcu(size_t imcu_id) = 0;
+  virtual std::vector<std::shared_ptr<Imcu>> get_imcus() const = 0;
+  virtual uint64_t count_total_rows() const = 0;
+  virtual uint64_t count_visible_rows(Rapid_scan_context *) const = 0;
+
+  Index::Index<uchar, row_id_t> *get_index(uint keynr);
+  const ArtIndexDescriptor *get_art_index_descriptor(uint keynr) const;
+  bool is_index_ordering_preserving(const std::string &key_name) const;
+
+  std::shared_ptr<TablePersistenceManager> recovery_manager_shared() const;
+  bool recovery_supported() const { return m_recovery_manager != nullptr; }
+
+  void quarantine_propagation() noexcept;
+  bool propagation_broken() const noexcept;
+
+  void set_load_watermark(uint64_t w) { m_load_watermark.store(w, std::memory_order_release); }
+  uint64_t load_watermark() const     { return m_load_watermark.load(std::memory_order_acquire); }
+
+  TableMetadata &meta();
+ protected:
+  std::shared_ptr<Utils::MemoryPool> m_memory_pool;    // per-table sub-pool
+  TableMetadata m_metadata;
+  std::vector<std::shared_ptr<Imcu>> m_imcus;
+  std::vector<ArtIndexDescriptor> m_art_index_descriptors;
+  std::unordered_map<std::string, std::unique_ptr<Index::Index<uchar, row_id_t>>> m_indexes;
+  std::shared_ptr<TablePersistenceManager> m_recovery_manager;
+  std::atomic<uint64_t> m_load_watermark{0};
+  std::atomic<bool> m_propagation_broken{false};
+};
+```
+
+`TableMetadata` (`imcs/table0meta.h`) is the schema snapshot the engine works from:
+normalized column widths, null-byte offsets/bitmasks, key parts, per-column
+`FieldMetadata` (encoding, compression level, dictionary, statistics), global
+counters (`total_rows`, `deleted_rows`, `version_count`), load status/type and access
+counts used by the autopilot.
+
+Two details matter for correctness:
+
+- `active_rows()` = `total_rows - deleted_rows`; it is a metadata estimate only.
+  Visibility decisions always go through the transaction/ReadView path
+  (`count_visible_rows()`), because a deleted row can still be visible to an older
+  snapshot.
+- `m_load_watermark` records the change-id high-water of the load that populated the
+  table. Propagation drops records at or below it: those rows were already read from
+  InnoDB by the load, so re-applying them would duplicate them. `0` means “not
+  populated by a load” and never skips.
+
+### Partitioned tables
+
+`PartTable::build_partitions()` builds one sub-`Table` per partition and publishes
+each as soon as it exists; loaders fill them through `get_partition()`. Each
+sub-table carries the parent's load watermark.
+
+## 3.3 IMCU
+
+An IMCU (In-Memory Compression/Column Unit) is the unit of row addressing, MVCC
+bookkeeping, statistics, and checkpointing. One IMCU holds
+`TableMetadata::rows_per_imcu` rows (default `SHANNON_ROWS_IN_CHUNK = 81920`), and
+every column of those rows lives in one `CU`.
+
+```cpp
+struct SHANNON_ALIGNAS imcu_header_t {
+  uint32 imcu_id{0};
+  row_id_t start_row{0};                 // global start row id
+  row_id_t end_row{0};                   // global end row id (exclusive)
+  size_t capacity{0};
+  std::atomic<size_t> current_rows{0};   // slots allocated (writer cursor)
+
+  std::unique_ptr<bit_array_t> del_mask;                 // shared delete bitmap
+  std::vector<std::unique_ptr<bit_array_t>> null_masks;  // per column
+  std::unique_ptr<TransactionJournal> txn_journal;       // metadata only
+  std::unique_ptr<StorageIndex> storage_index;           // zone maps per column
+  std::unique_ptr<RowDirectory> row_directory;           // optional
+
+  std::atomic<uint64> insert_count{0}, update_count{0}, delete_count{0};
+  Transaction::ID min_trx_id{Transaction::MAX_ID}, max_trx_id{0};
+  uint64 min_scn{UINT64_MAX}, max_scn{0};
+  size_t version_count{0};
+  double delete_ratio{0.0};
+  enum Status { ACTIVE, READ_ONLY, COMPACTING, TOMBSTONE };
+  std::atomic<Status> status{ACTIVE};
+};
+```
+
+### Publication frontier
+
+A row slot is reserved by `allocate_row_id()` *before* its cells are written, so a
+reader bounded by `current_rows` could observe a half-applied row. Reads are instead
+bounded by `PublishFrontier`:
+
+```cpp
+/**
+  Readers may only see a *contiguous* prefix: rows [0, published()) are complete.
+  complete(slot) sets the slot's ready bit and then advances the frontier over the
+  run of ready slots that starts at the frontier. The release/acquire pair on the
+  ready bits carries the row's data.
+*/
+class PublishFrontier {
+ public:
+  size_t published() const;
+  void complete(size_t slot);          // DML path
+  void publish_all(size_t rows);       // snapshot restore only
+  void reset();
+};
+```
+
+`Imcu::complete_row(local_row_id)` is the only way a DML row becomes visible;
+`set_current_rows(n)` is used by snapshot restore, where every row is complete by
+construction.
+
+### Locking
+
+- `m_header_mutex` protects the header (delete/null masks, counters, statistics).
+- `mutation_mutex` is the DML/checkpoint barrier. Every DML mutation holds it
+  **exclusively for its whole duration**, so a rollback can never pop a version
+  created by a concurrent DML, and a checkpoint sees one logical cut.
+- Column data has its own `CU` lock; scans copy normalized bytes under the IMCU
+  mutation lock, then release it before joins/aggregation/spill.
+
+### Tombstones and the `delete_count` invariant
+
+`delete_count == 0` is used as proof that no `del_mask` bit is set, which enables the
+O(1) whole-IMCU visibility fast path (`is_fully_visible()`). Therefore **every**
+`del_mask` setter must move the counter: `set_tombstone_locked()`,
+`add_tombstones_locked()` (transaction abort), replay of a committed delete, and
+`deserialize()` (which rebuilds the counter from `del_mask->count_ones()` because the
+counter itself is not serialized).
+
+## 3.4 Column unit (CU)
+
+`CU` (`imcs/cu.h`) stores one column of one IMCU. Its header keeps the owning IMCU,
+the column descriptor, and a zone map:
+
+```cpp
+struct CUFieldDesc {
+  Field *src_field{nullptr};
+  enum_field_types type{MYSQL_TYPE_NULL};
+  enum_field_types storage_type{MYSQL_TYPE_NULL};   // real_type(), for ENUM/SET
+  bool nullable{false};
+  size_t pack_length{0};
+  size_t normalized_length{0};                      // IMCS slot width
+  const CHARSET_INFO *charset{nullptr};
+
+  Compress::ENCODING_TYPE encoding{Compress::ENCODING_TYPE::NONE};
+  Compress::COMPRESS_LEVEL compression_level{...};
+  std::shared_ptr<Compress::Dictionary> dictionary;
+};
+
+struct SHANNON_ALIGNAS CU_header {
+  Imcu *owner_imcu{nullptr};
+  uint32 column_id{0};
+  CUFieldDesc field_desc;
+  std::atomic<double> min_value{DBL_MAX};
+  std::atomic<double> max_value{std::numeric_limits<double>::lowest()};
+  std::atomic<double> sum{0};
+};
+```
+
+Data lives in a pool-allocated buffer of `capacity * normalized_length` bytes.
+`normalized_length` is the internal representation width, not MySQL's
+`pack_length()`: string columns store a 4-byte dictionary id, while fixed-width
+integers store their value. Callers that need a full MySQL record image must use the
+`ColumnChunk(Field*, size, field_width)` constructor instead.
+
+### MVCC in a CU
+
+Updates do not page out to an undo log. `CU::update()` writes the new value and
+appends a before-image to `ColumnVersionManager`; `get_visible_cell()` resolves a
+cell for a reader by checking `InnoDB ReadView` visibility of the creator
+transaction, then falls back to the version chain if the current image is newer than
+the reader. `commit_transaction()` finalizes before-images, `rollback_update()`
+restores the head image without creating a new version, and
+`purge_versions(min_active_scn)` reclaims versions no snapshot can reach.
+
+### Serialization
+
+`CU::serialize()` produces a self-describing, CRC-32C-protected image
+(`CU_SERIAL_MAGIC = 0x55484353`, `CU_FORMAT_VERSION = 2`):
+
+```
+magic | version | flags | column_id | field_type | encoding | compress_algo | reserved
+pack_length | normalized_length | original_data_size | row_count
+zone map (min/max/sum)
+data payload (payload_size, payload)
+bit-packed section   (when CU_FLAG_BITPACKED: bit_width, bias)
+dictionary           (when CU_FLAG_HAS_DICT: entry_count, entries)
+version journal      (when CU_FLAG_HAS_VERSIONS: row_id, txn_id, scn, val)
+varlen values        (when CU_FLAG_HAS_VARLEN: row_id, length, data)
+CRC-32C
+```
+
+Flags: `CU_FLAG_COMPRESSED 0x01`, `CU_FLAG_HAS_DICT 0x02`,
+`CU_FLAG_HAS_VERSIONS 0x04`, `CU_FLAG_HAS_VARLEN 0x08`, `CU_FLAG_BITPACKED 0x10`.
+
+Deserialization validates sizes, enum values and cross-field relations **before**
+allocating (payload ≤ original size, row_count × slot width = original size,
+dictionary/varlen caps, `MAX_CU_SNAPSHOT_SIZE`). Format version 1 blobs are rejected
+by version because every compressed stripe layout changed when LZ4/Zlib payloads
+gained a 4-byte original-length prefix.
+
+### Variable-length data
+
+`VarlenDataPool` (`imcs/varlen0data.h`) keeps BLOB/TEXT/JSON/VECTOR payloads outside
+the slot. A slot stores a `VarlenReference` (block id, offset, length);
+`get_data_ptr()` returns a `VarlenReadGuard` (shared lock), never a bare pointer.
+Large payloads are retired and reclaimed in blocks; `retire()` is idempotent, and
+`live_allocations == 0` drives block reclamation.
+
+## 3.5 Encoding, compression and the local dictionary
+
+Encoding is chosen **per column** from the column comment at load time:
+
+```cpp
+std::regex column_encoding_patt(
+    "RAPID_COLUMN\\s*=\\s*ENCODING\\s*=\\s*(SORTED|VARLEN|BITPACK)",
+    std::regex_constants::nosubs | std::regex_constants::icase);
+```
+
+```sql
+CREATE TABLE t (
+  id     BIGINT PRIMARY KEY,
+  city   VARCHAR(32) COMMENT 'RAPID_COLUMN=ENCODING=SORTED',
+  doc    TEXT        COMMENT 'RAPID_COLUMN=ENCODING=VARLEN',
+  qty    INT         COMMENT 'RAPID_COLUMN=ENCODING=BITPACK'
+) SECONDARY_ENGINE=RAPID;
+```
+
+`Compress::ENCODING_TYPE { NONE, SORTED, VARLEN, BITPACK }` is persisted as a
+`uint8` in the CU header and in column metadata, so values are **appended, never
+inserted**.
+
+String columns (except off-page blobs, ENUM and SET) get a `Compress::Dictionary`:
+`CU::write()` hands the value to `Dictionary::store(data, len, encoding)`, which
+compresses it with the column's algorithm and returns a 4-byte id; the slot keeps
+that id, and reading resolves it back to text. `Dictionary::order_ranks()` optionally
+provides collation-correct ordering ranks (bounded to 65536 slots / 8 MiB of decoded
+text) so that MIN/MAX and comparison masks can work on ids without assuming
+insertion order.
+
+CU blocks are compressed with LZ4 first, then ZSTD level 3, and are left
+uncompressed when neither saves at least 10%. `compress()` refuses an already
+compressed CU and a bit-packed CU.
+
+## 3.6 Bit-packed integer columns
+
+`Compress::BitPackedColumn` (`compress/bitpack.{h,cpp}`) stores a fixed-width integer
+column as a value-biased bit stream:
+
+- `WidthFor(min, max)` returns 1..32 bits, or 0 when the domain needs more than 32
+  bits (the column then stays canonical).
+- `CU::pack(row_count)` scans the canonical slots for `[min, max]` over non-NULL
+  rows, builds the stream in a temporary buffer, copies it over `m_data`, and
+  re-attaches `m_packed`.
+- `m_packed.valid()` — not the encoding tag — is the runtime switch: a tagged column
+  is canonical until `pack()` runs.
+- A write that leaves the domain **unpacks** the column first; it never silently
+  produces a wrong code. NULL values write no code at all (the null mask hides the
+  stale code).
+- `pack()` refuses a CU with update history (`has_any_version()`), so `UPDATE`
+  effectively unpacks; `garbage_collect()` re-packs once the versions are purged.
+
+Packing is triggered by `Imcu::update_storage_index()`, which runs right after a load
+in `Imcs::finalize_load_statistics()`. The packed stream is persisted
+(`CU_FLAG_BITPACKED` + `bit_width`/`bias` section) and restored by
+`restore_snapshot()`.
+
+Execution fast paths:
+
+- `Simple_Predicate::integer_range()` maps `=, <, <=, >, >=, BETWEEN` to one clamped
+  interval; `CU::match_value_range()` → `BitPackedColumn::MatchValueRange` matches on
+  packed words.
+- `CU::decode_packed_range()` decodes a contiguous batch into the scan context's
+  scratch buffer, so the scan does not go through `get_visible_cell()` per row.
+- A consumer can ask for a **reduction** instead of values
+  (`ColumnChunk::set_reduce_mask()` with `kCount`/`kSum`/`kMinMax`); the producer
+  fills `PackedReduction` (rows, non-NULL count, `__int128` sum, min/max) and skips
+  materializing the column.
+
+Instrumentation counters: `cu_bitpacked_columns_total`,
+`query_bitpacked_predicate_rows_total`, `query_bitpacked_unpack_rows_total`,
+`query_bitpacked_aggregate_rows_total`. They are internal
+(`RapidMonitor::Metrics`), exported through the telemetry metrics service
+(`rapid.bitpack.*`) and printed per statement in debug builds as `RAPID_STATS`;
+they are not SQL status variables.
+
+## 3.7 Storage index and column statistics
+
+Every IMCU automatically builds In-Memory Storage Indexes — per-column zone maps used
+to skip IMCUs that cannot match a predicate:
+
+```cpp
+class StorageIndex {
+  struct ColumnStats {
+    std::atomic<double> min_value, max_value, sum, avg;
+    std::atomic<size_t> null_count;
+    std::atomic<bool>   has_null;
+    std::atomic<size_t> distinct_count;   // HyperLogLog estimate
+    std::string min_string, max_string;   // non-atomic, guarded by m_string_mutex
+    bool has_string_seen;
+    std::vector<double> histogram;
   };
-
-  explicit Cu(Field *field);
-  virtual ~Cu();
-  Cu(Cu &&) = delete;
-  Cu &operator=(Cu &&) = delete;
-
-  // initialization. these're for internal.
-  uint rnd_init(bool scan);
-  // End of Rnd scan
-  uint rnd_end();
-  // writes the data into this chunk. length unspecify means calc by chunk.
-  uchar *write_data_direct(ShannonBase::RapidContext *context, uchar *data,
-                           uint length = 0);
-  // reads the data by from address.
-  uchar *read_data_direct(ShannonBase::RapidContext *context, uchar *buffer);
-  // reads the data by rowid to buffer.
-  uchar *read_data_direct(ShannonBase::RapidContext *context, uchar *rowid,
-                          uchar *buffer);
-  // deletes the data by rowid
-  uchar *delete_data_direct(ShannonBase::RapidContext *context, uchar *rowid);
-  // deletes all
-  uchar *delete_all_direct();
-  // updates the data with rowid with the new data.
-  uchar *update_data_direct(ShannonBase::RapidContext *context, uchar *rowid,
-                            uchar *data, uint length = 0);
-  // flush the data to disk. by now, we cannot impl this part.
-  uint flush_direct(ShannonBase::RapidContext *context, uchar *from = nullptr,
-                    uchar *to = nullptr);
-  inline Compress::Dictionary *local_dictionary() const {
-    return m_header->m_local_dict.get();
-  }
-  Cu_header *get_header() { return m_header.get(); }
-  // gets the base address of chunks.
-  uchar *get_base();
-  void add_chunk(std::unique_ptr<Chunk> &chunk);
-  inline Chunk *get_chunk(uint chunkid) {
-    return (chunkid < m_chunks.size()) ? m_chunks[chunkid].get() : nullptr;
-  }
-  inline Chunk *get_first_chunk() { return get_chunk(0); }
-  inline Chunk *get_last_chunk() { return get_chunk(m_chunks.size() - 1); }
-  inline size_t get_chunk_nums() { return m_chunks.size(); }
-
-  uchar *seek(size_t offset);
-  inline Index *get_index() { return m_index.get(); }
-
- private:
-  uint m_magic{SHANNON_MAGIC_CU};
-  // proctect header.
-  std::mutex m_header_mutex;
-  // header info of this Cu.
-  std::unique_ptr<Cu_header> m_header{nullptr};
-  // chunks in this cu.
-  std::vector<std::unique_ptr<Chunk>> m_chunks;
-  // current chunk read.
-  std::atomic<uint32> m_current_chunk_id{0};
-  // index of Cu
-  std::unique_ptr<Index> m_index{nullptr};
+ public:
+  bool can_skip_imcu(const std::vector<std::unique_ptr<Predicate>> &) const;
+  bool can_skip_imcu_locked(...) const;     // caller already holds the mutation lock
+  double estimate_selectivity(const std::vector<Predicate> &) const;
+  void invalidate_pruning();                // UPDATE/DELETE makes zones non-conservative
 };
 ```
 
-- Chunk
+Rules:
 
-The basic unit to store the data.
+- `can_skip_imcu_locked()` exists because `std::shared_mutex` is not reentrant: a
+  caller that already holds the IMCU mutation lock must not re-acquire it shared.
+- Any UPDATE/DELETE/rollback calls `invalidate_pruning()`; a zone map that is no
+  longer conservative must not prune.
+- `NOT_EQUAL` prunes only when `null_cnt == 0 && min == max == target`.
+
+Table-level `ColumnStatistics` (`imcs/col0stats.h`) adds what the optimizer needs:
+equi-height histograms, HyperLogLog NDV, reservoir samples and quantiles. Counters
+use a seqlock (`BasicStats::version`; odd means a writer is in progress) and
+`finalize()` retries until the version is stable. `AVG` uses a non-NULL denominator;
+an all-NULL column reports “unavailable”, not 0.
+
+## 3.8 ART index
+
+Rapid does not reuse InnoDB's B-trees. Each MySQL key becomes an Adaptive Radix Tree
+(`imcs/index/art/`), wrapped by `Index::Index<uchar, row_id_t>` and described by an
+`ArtIndexDescriptor` compiled from `TABLE::key_info` at load/open time.
+
+### Key encoding
+
+`RapidKeyCodec` frames each logical key part so that multipart-prefix equality is
+unambiguous and, when every part is order-preserving, MySQL range semantics survive:
 
 ```
-class Chunk : public MemoryObject {
- public:
-  using Chunk_header = struct alignas(CACHE_LINE_SIZE) Chunk_header_t {
-   public:
-    // is null or not.
-    bool m_null{false};
-    // whether it is var type or not
-    bool m_varlen{false};
-    // data type in mysql.
-    enum_field_types m_chunk_type{MYSQL_TYPE_TINY};
-    // field no.
-    uint16 m_field_no{0};
-    // pointer to the next or prev.
-    Chunk *m_next_chunk{nullptr}, *m_prev_chunk{nullptr};
-    // statistics data.
-    std::atomic<double> m_max{0}, m_min{0}, m_median{0}, m_middle{0}, m_avg{0},
-        m_sum{0};
-    std::atomic<uint64> m_rows{0};
-  };
-  explicit Chunk(Field *field);
-  virtual ~Chunk();
-  Chunk(Chunk &&) = delete;
-  Chunk &operator=(Chunk &&) = delete;
+ASC:  [NULL=00 | NONNULL=01] [01,b0] [01,b1] ... [00]
+DESC: bitwise NOT of the complete ASC part
+```
 
-  Chunk_header *get_header() {
-    std::scoped_lock lk(m_header_mutex);
-    return m_header.get();
-  }
-  // initial the read opers.
-  uint rnd_init(bool scan);
-  // End of Rnd scan.
-  uint rnd_end();
-  // writes the data into this chunk. length unspecify means calc by chunk.
-  uchar *write_data_direct(ShannonBase::RapidContext *context, uchar *data,
-                           uint length = 0);
-  // reads the data by from address .
-  uchar *read_data_direct(ShannonBase::RapidContext *context, uchar *buffer);
-  // reads the data by rowid.
-  uchar *read_data_direct(ShannonBase::RapidContext *context, uchar *rowid,
-                          uchar *buffer);
-  // deletes the data by rowid.
-  uchar *delete_data_direct(ShannonBase::RapidContext *context, uchar *rowid);
-  // deletes all.
-  uchar *delete_all_direct();
-  // updates the data.
-  uchar *update_date_direct(ShannonBase::RapidContext *context, uchar *rowid,
-                            uchar *data, uint length = 0);
-  // flush the data to disk. by now, we cannot impl this part.
-  uint flush_direct(RapidContext *context, uchar *from = nullptr,
-                    uchar *to = nullptr);
-  // the start loc of chunk. where the data wrtes from.
-  inline uchar *get_base() const { return m_data_base; }
-  // the end loc of chunk. is base + chunk_size
-  inline uchar *get_end() const { return m_data_end; }
-  // gets the max valid loc of current the data has written to.
-  inline uchar *get_data() const { return m_data; }
-  bool is_full() { return (m_data == m_data_end) ? true : false; }
-  ha_rows records_in_range(ShannonBase::RapidContext *context, double &min_key,
-                           double &max_key);
+Each key part is compiled with one of three codecs:
 
-  uchar *where(uint offset);
-  uchar *seek(uint offset);
+| Mode | Used for | Effect |
+| --- | --- | --- |
+| `KEY_IMAGE` | types without a proven order-preserving byte image | equality only |
+| `SORTABLE_VALUE` | numeric/decimal, normalized for lexicographic order | range capable |
+| `COLLATION_WEIGHT` | strings via `strnxfrm()` | range capable under the collation |
 
- private:
-  std::mutex m_header_mutex;
-  std::unique_ptr<Chunk_header> m_header{nullptr};
-  // started or not
-  std::atomic<uint8> m_inited;
-  std::mutex m_data_mutex;
-  /** the base pointer of chunk, and the current pos of data. whether data
-   * should be in order or not */
-  uchar *m_data_base{nullptr};
-  // current pointer, where the data is. use write.
-  std::atomic<uchar *> m_data{nullptr};
-  // pointer of cursor, which used for reading.
-  std::atomic<uchar *> m_data_cursor{nullptr};
-  // end address of memory, to determine whether the memory is full or not.
-  uchar *m_data_end{nullptr};
-  // the check sum of this chunk. it used to do check when the data flush to
-  // disk.
-  uint m_check_sum{0};
-  // maigic num of chunk.
-  uint m_magic = SHANNON_MAGIC_CHUNK;
+`ArtKeyMode::ORDERED` is only advertised when every part qualifies; otherwise the key
+is `EXACT` and `is_index_ordering_preserving()` returns false, which switches the
+handler to point lookups only. Unknown metadata fails closed.
+
+### Concurrency
+
+```cpp
+struct Art_tree {
+  ArtNodePtr root;                 // shared_ptr node tree
+  std::atomic<size_t> size{0};
+  // Bumped (under the exclusive lock) by every mutation. A cursor that released the
+  // shared lock between steps compares it to detect a stale path and re-seeks by key.
+  std::atomic<uint64_t> version{0};
+  mutable std::shared_mutex tree_mutex;
 };
 ```
 
-In its constructor function, to allocate memory and set some pointers.
+- Writers take `tree_mutex` exclusively; readers take it shared for a descent.
+- `MAX_PREFIX_LEN = 16`: path compression beyond 16 bytes keeps the true
+  `partial_len` and falls back to a leaf key probe.
+- `ART_try_insert()` reports `INSERTED | DUPLICATE | REPLACED | REJECTED`, which the
+  index build and load must check — `ART_insert()`'s `nullptr` is ambiguous (it is
+  also the “key was new” answer).
+- `ART_move_value()` moves a value atomically under one lock, so an index-swap on
+  UPDATE is never observed as “under neither key”; it is idempotent for replays.
+- `ARTIterator` pins the tree version; when it changes, `resume()` re-seeks.
 
-```
-Chunk::Chunk(Field *field) {
-  ut_ad(field);
-  ut_ad(ShannonBase::SHANNON_CHUNK_SIZE < rapid_memory_size);
-  m_inited = handler::NONE;
+## 3.9 Scan path: `RapidCursor`
 
-  m_header = std::make_unique<Chunk_header> ();
-  if (!m_header.get()) {
-    assert(false);
-    return ;
-  }
+`RapidCursor` (`imcs/table0view.h`) is the single scan object behind both the row and
+batch handler interfaces. It owns the IMCU reader pins, the column chunks, the
+predicates, the projection and the scan limit/offset.
 
-  /**m_data_base，here, we use the same psi key with buffer pool which used in
-   * innodb page allocation. Here, we use ut::xxx to manage memory allocation
-   * and free as innobase doese. In SQL lay, we will use MEM_ROOT to manage the
-   * memory management. In IMCS, all modules use ut:: to manage memory operations,
-   * it's an effiecient memory utils. it has been initialized in
-   * ha_innodb.cc: ut_new_boot(); */
-  if (likely(rapid_allocated_mem_size + ShannonBase::SHANNON_CHUNK_SIZE <=
-      rapid_memory_size)) {
-    m_data_base = static_cast<uchar *>(ut::aligned_alloc(ShannonBase::SHANNON_CHUNK_SIZE,
-        ALIGN_WORD(ShannonBase::SHANNON_CHUNK_SIZE, SHANNON_ROW_TOTAL_LEN)));
-
-    if (unlikely(!m_data_base)) {
-      my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), "Chunk allocation failed");
-      return;
-    }
-    m_data = m_data_base;
-    m_data_cursor = m_data_base;
-    m_data_end =
-        m_data_base + static_cast<ptrdiff_t>(ShannonBase::SHANNON_CHUNK_SIZE);
-    rapid_allocated_mem_size += ShannonBase::SHANNON_CHUNK_SIZE;
-
-    m_header->m_avg = 0;
-    m_header->m_sum = 0;
-    m_header->m_rows = 0;
-
-    m_header->m_max = std::numeric_limits<long long>::lowest();
-    m_header->m_min = std::numeric_limits<long long>::max();
-    m_header->m_median = std::numeric_limits<long long>::lowest();
-    m_header->m_middle = std::numeric_limits<long long>::lowest();
-
-    m_header->m_field_no = field->field_index();
-    m_header->m_chunk_type = field->type();
-    m_header->m_null = field->is_nullable();
-    switch (m_header->m_chunk_type) {
-      case MYSQL_TYPE_VARCHAR:
-      case MYSQL_TYPE_BIT:
-      case MYSQL_TYPE_JSON:
-      case MYSQL_TYPE_TINY_BLOB:
-      case MYSQL_TYPE_BLOB:
-      case MYSQL_TYPE_MEDIUM_BLOB:
-      case MYSQL_TYPE_VAR_STRING:
-      case MYSQL_TYPE_STRING:
-      case MYSQL_TYPE_GEOMETRY:
-        m_header->m_varlen = true;
-        break;
-      default:
-        m_header->m_varlen = false;
-        break;
-    }
-  } else {
-    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0),
-             "Rapid allocated memory exceeds over the maximum");
-    return;
-  }
-}
-```
-
-#### 1.3.3 ART index
-Adaptive Radix Tree from https://github.com/armon/libart is introuduced into Rpaid. For more information about ART pls refer to the corresponding papers or soemthing else.
-
-#### 2.3.4 Full Table Scan
-The baisc table operation of Rapid engine is full table scan. we have implemented the full table scan.
-```
-class ha_rapid : public handler {
-  ...
-  int rnd_init(bool) override;
-  int rnd_next(unsigned char *) override;
-  int rnd_end() override;
-  ..
-```
-
-In order to support perform the table scan on every CUs. `ImcsReader` and `CuView` are employed into Rapid. 
-
-The CuView is a view of a Cu, it provides a index or full table scan operation to cruise over the Cu to check the data and return the satisfied data.
-Taking a sequential full table scan as an instance. It check very chunk to test the visibility condition met or not. if it met, then returned it.
-
-```
-int CuView::read(ShannonBaseContext *context, uchar *buffer, size_t length) {
-  DBUG_TRACE;
-  ut_a(context && buffer);
-  RapidContext *rpd_context = dynamic_cast<RapidContext *>(context);
-  if (!m_source_cu) return HA_ERR_END_OF_FILE;
-
-  // gets the chunks belongs to this cu.
-  auto chunk = m_source_cu->get_chunk(m_rnd_chunk_rid);
-  while (chunk) {
-    ptrdiff_t diff = m_rnd_rpos - chunk->get_data();
-    if (unlikely(diff >= 0)) {  // to the next
-      m_rnd_chunk_rid.fetch_add(1,
-          std::memory_order::memory_order_acq_rel);
-      chunk = m_source_cu->get_chunk(m_rnd_chunk_rid);
-      if (!chunk) return HA_ERR_END_OF_FILE;
-      m_rnd_rpos.store(chunk->get_base(), std::memory_order_acq_rel);
-      continue;
-    }
-
-    uint8 info =
-        *((uint8 *)(m_rnd_rpos + SHANNON_INFO_BYTE_OFFSET));  // info byte
-    uint64 trxid =
-        *((uint64 *)(m_rnd_rpos + SHANNON_TRX_ID_BYTE_OFFSET));  // trxid bytes
-    // visibility check at firt.
-    table_name_t name{const_cast<char *>(m_source_table->s->table_name.str)};
-    ReadView *read_view = trx_get_read_view(rpd_context->m_trx);
-    ut_ad(read_view);
-    if (!read_view->changes_visible(trxid, name) ||
-        (info & DATA_DELETE_FLAG_MASK)) {  // invisible and deleted
-      // TODO: travel the change link to get the visibile version data.
-      m_rnd_rpos.fetch_add(SHANNON_ROW_TOTAL_LEN,
-                           std::memory_order_acq_rel);  // to the next value.
-      diff = m_rnd_rpos - chunk->get_data();
-      if (diff >= 0) {
-        m_rnd_chunk_rid.fetch_add(1, std::memory_order::memory_order_seq_cst);
-        chunk = m_source_cu->get_chunk(m_rnd_chunk_rid);
-        if (!chunk) return HA_ERR_END_OF_FILE;
-        m_rnd_rpos.store(chunk->get_base(), std::memory_order_acq_rel);
-        continue;
-      }  // no data here to the next.
-    }
-
-    memcpy(buffer, m_rnd_rpos, SHANNON_ROW_TOTAL_LEN);
-    m_rnd_rpos.fetch_add(SHANNON_ROW_TOTAL_LEN,
-                         std::memory_order_acq_rel);  // go to the next.
-    return 0;
-  }
-  return HA_ERR_END_OF_FILE;
-}
-```
-
-#### 1.3.5 Index Table Scan
-
-As full table scan, rapid also support index table scan by impl the following interfances.
-
-```
-class ha_rapid : public handler {
+```cpp
+class RapidCursor : public MemoryObject {
  public:
-  int index_init(uint keynr, bool sorted) override;
+  int open();   // resolve the table, acquire reader pins
+  int close();
+  int init();   // bind to the THD ReadView, build buffers, reset state
+  int end();    // release cursor state and pins
+  void reset_scan();               // rewind without touching the transaction
 
-  int index_end() override;
+  int next(uchar *buf);            // row path
+  int next(size_t batch_size, std::pmr::vector<ColumnChunk> &data, size_t &read_cnt);
+
+  int next_projected(size_t capacity, std::pmr::vector<ColumnChunk> &chunks,
+                     size_t &rows, const std::vector<uint32_t> &projection);
+  int complete_projection(std::pmr::vector<ColumnChunk> &chunks,
+                          const std::pmr::vector<uint32_t> &selection);
 
   int index_read(uchar *buf, const uchar *key, uint key_len,
-                 ha_rkey_function find_flag) override;
+                 ha_rkey_function find_flag, bool navigation = false);
+  int index_next_batch(size_t batch_size, ..., bool reverse = false);
 
-  int index_read_last(uchar *buf, const uchar *key, uint key_len) override;
-
-  int index_next(uchar *buf) override;
-
-  int index_next_same(uchar *buf, const uchar *key, uint keylen) override;
-
-  int index_prev(uchar *buf) override;
-
-  int index_first(uchar *buf) override;
-
-  int index_last(uchar *buf) override;
-
+  CU *reduce_column_cu(uint32 col, row_id_t global_rowid) const;
+  bool column_packed_from(uint32 col, size_t from_imcu) const;
+};
 ```
-For the detail, please refer to the corresponding codes.
 
+Scan semantics that matter:
 
-#### 1.3.6 Index Condition pushdown to Rapid
+- `init()` follows a fixed order that is a correctness requirement, not an
+  optimization: **(1)** acquire the exact primary InnoDB `ReadView`, **(2)** capture
+  the table's current propagation watermark, **(3)** trigger propagation and wait
+  only for that watermark, **(4)** start the scan. Capturing the watermark before
+  the ReadView would let a primary transaction commit in between: the new ReadView
+  could see it while Rapid had not been required to materialize it. The watermark is
+  deliberately not re-captured while waiting — changes enqueued after that point
+  cannot become visible in the already-fixed ReadView, so chasing them would only
+  starve analytical queries under continuous OLTP traffic.
+- All scan paths use the pinned `m_scan_imcus` snapshot; they never re-resolve an
+  IMCU mid-scan, which would bypass the reader-pin/compaction protocol.
+- Every entry point zeroes its row counter before returning `HA_ERR_END_OF_FILE`, so
+  EOF never carries rows.
+- An index scan materializes rows in ART key order. Per-row materialization is
+  retained for ordered scans because grouping IMCUs with a `std::map` would reorder
+  rows and break the ordering contract.
+- `HA_READ_BEFORE_KEY` is always `(-∞, search_key)` and must not depend on the
+  handler's end range.
+- Index rollback removes a **value** (`Index::remove(key, key_len, &rowid,
+  sizeof(rowid))`), never a whole key: duplicate secondary keys map to many row ids.
 
-In ShannonBase Rapid, we support ICP due to the index eanbled in Rapid.
+### Two-phase read
 
+A filter directly above an eligible table scan first asks only for its condition
+columns (`next_projected()`), keeping the physical row ids of the rows that pass.
+`complete_projection()` then gathers the missing columns for exactly those rows, in
+the same scan context and ReadView. The two calls are synchronous; no other read or
+cursor repositioning may occur between them. A rejected preflight returns
+`HA_ERR_WRONG_COMMAND` only when nothing was produced, which lets the caller fall back
+to an ordinary selected-batch read.
+
+## 3.10 Load/Unload
+
+The user-facing syntax is the standard MySQL secondary-engine syntax:
+
+```sql
+CREATE TABLE orders (
+  id   BIGINT NOT NULL AUTO_INCREMENT,
+  city VARCHAR(32) COMMENT 'RAPID_COLUMN=ENCODING=SORTED',
+  qty  INT,
+  PRIMARY KEY (id)
+) ENGINE=InnoDB SECONDARY_ENGINE=RAPID;
+
+ALTER TABLE orders SECONDARY_LOAD;     -- load into Rapid
+ALTER TABLE orders SECONDARY_UNLOAD;   -- drop the in-memory image
 ```
+
+`ALTER TABLE ... SECONDARY_LOAD` takes `MDL_EXCLUSIVE` on the table in the SQL layer
+(`sql/sql_table.cc: mysql_secondary_load_or_unload`), so no concurrent DML/query/DDL
+can touch it during the load.
+
+`ha_rapid::load_table()` then runs these steps:
+
+1. `check_loadable()`:
+   - the table must not already be loaded;
+   - it must have a primary key;
+   - every column not marked `NOT SECONDARY` must have a supported type.
+2. `Populator::prepare_load()` captures the propagation state/watermark the load
+   will start from.
+3. A `Rapid_load_context` is created with `m_oper = LOAD`, the statement's InnoDB
+   transaction, and a freshly allocated SCN.
+4. `Imcs::load_table()` creates the table memo (and, when recovery is enabled,
+   re-initializes the notification epoch), then scans the InnoDB table under
+   `READ COMMITTED` — so only committed rows are visible — using the parallel
+   reader when the row count exceeds `rapid_parallel_load_threshold`, a primary key
+   exists, and the resource governor is not in a limiting mode. Rows are written
+   into the CUs, ART indexes are built, and the load watermark is stamped.
+5. `finalize_load_statistics()` finalizes `ColumnStatistics`, refreshes storage
+   indexes and packs `BITPACK` columns.
+6. The `RapidShare` is registered in `shannon_loaded_tables`. After a successful
+   load with recovery enabled, the notification tracker starts from the current
+   `BinlogPosition`, which is the boundary a later checkpoint will certify.
+7. `Populator::start()` starts change propagation.
+
+A reload of an already-loaded table is rejected (`already loaded`); the supported way
+to rebuild an image is `SECONDARY_UNLOAD` followed by `SECONDARY_LOAD`.
+`ha_rapidpart` additionally accepts `SECONDARY_LOAD PARTITION (...)`, which is the
+only SQL way to re-run a load for selected partitions.
+
+`SECONDARY_UNLOAD` first stops propagation for the table
+(`Populator::unload(table_id)`), then destroys the IMCUs, removes the
+`performance_schema.rpd_columns` rows, erases the `shannon_loaded_tables` entry and
+notifies the mirror registry.
+
+The `NOT SECONDARY` column attribute keeps a column out of Rapid entirely:
+
+```sql
+CREATE TABLE t (id INT PRIMARY KEY, payload JSON NOT SECONDARY)
+  SECONDARY_ENGINE=RAPID;
+```
+
+## 3.11 Storage interface of Rapid
+
+`ha_rapid` serves the SQL layer through two families of methods:
+
+| Path | Methods |
+| --- | --- |
+| Row access | `rnd_init`, `rnd_next`, `rnd_end`, `rnd_pos`, `position` |
+| Batch access | `rnd_next_batch`, `rnd_next_projected_batch`, `complete_batch_projection` |
+| Index access | `index_init`, `index_read`, `index_read_last`, `index_next`, `index_next_same`, `index_prev`, `index_first`, `index_last`, `index_next_batch` |
+| Ranges | `read_range_first`, `read_range_next`, `records_in_range` |
+| Statistics | `records`, `info`, `scan_time`, `index_flags` |
+| Load/unload | `load_table`, `unload_table` |
+| EXPLAIN | `explain_extra()` (returns the rewritten plan description) |
+
+```cpp
 handler::Table_flags ha_rapid::table_flags() const {
-  ulong flags = HA_READ_NEXT | HA_READ_PREV | HA_READ_ORDER | HA_READ_RANGE |
-                HA_KEYREAD_ONLY | HA_DO_INDEX_COND_PUSHDOWN;
+  ulong flags = HA_READ_NEXT | HA_READ_PREV | HA_READ_ORDER |
+                HA_READ_RANGE | HA_KEYREAD_ONLY;
   return flags;
 }
-
-int ha_rapid::key_cmp(KEY_PART_INFO *key_part, const uchar *key, uint key_length) {
-  uint store_length;
-
-  for (const uchar *end = key + key_length; key < end;
-       key += store_length, key_part++) {
-    int cmp;
-    const int res = (key_part->key_part_flag & HA_REVERSE_SORT) ? -1 : 1;
-    store_length = key_part->store_length;
-    if (key_part->null_bit) {
-      /* This key part allows null values; NULL is lower than everything */
-      const bool field_is_null = key_part->field->is_null();
-      if (*key)  // If range key is null
-      {
-        /* the range is expecting a null value */
-        if (!field_is_null) return res;  // Found key is > range
-        /* null -- exact match, go to next key part */
-        continue;
-      } else if (field_is_null)
-        return -res;  // NULL is less than any value
-      key++;          // Skip null byte
-      store_length--;
-    }
-    if ((cmp = key_part->field->key_cmp(key, key_part->length)) < 0)
-      return -res;
-    if (cmp > 0) return res;
-  }
-  return 0;  // Keys are equal
-}
-
-int ha_rapid::compare_key_icp(const key_range *range) {
-  int cmp;
-  if (!range) return 0;  // no max range
-  cmp = key_cmp(range_key_part, range->key, range->length);
-  if (!cmp) cmp = get_key_comp_result();
-  if (get_range_scan_direction() == RANGE_SCAN_DESC) cmp = -cmp;
-  return cmp;
-}
-
-unsigned long ha_rapid::index_flags(unsigned int idx, unsigned int part,
-                                   bool all_parts) const {
-  //here, we support the same index flag as primary engine.
-  const handler *primary = ha_get_primary_handler();
-  const unsigned long primary_flags =
-      primary == nullptr ? 0 : primary->index_flags(idx, part, all_parts);
-
-  if(pushed_idx_cond) {}
-  // Inherit the following index flags from the primary handler, if they are
-  // set:
-  //
-  // HA_READ_RANGE - to signal that ranges can be read from the index, so that
-  // the optimizer can use the index to estimate the number of rows in a range.
-  //
-  // HA_KEY_SCAN_NOT_ROR - to signal if the index returns records in rowid
-  // order. Used to disable use of the index in the range optimizer if it is not
-  // in rowid order.
-
-  return ((HA_READ_NEXT | HA_READ_PREV | HA_READ_ORDER |
-           HA_KEYREAD_ONLY | HA_DO_INDEX_COND_PUSHDOWN |
-           HA_READ_RANGE | HA_KEY_SCAN_NOT_ROR) & primary_flags);
-}
-
-Item *ha_rapid::idx_cond_push(uint keyno, Item *idx_cond)
-{
-  DBUG_TRACE;
-  ut_ad(keyno != MAX_KEY);
-  ut_ad(idx_cond != nullptr);
-
-  pushed_idx_cond = idx_cond;
-  pushed_idx_cond_keyno = keyno;
-  in_range_check_pushed_down = true;
-
-  /* We will evaluate the condition entirely */
-  return nullptr;
-}
-
-/**
-Index Condition Pushdown interface implementation */
-
-/** Shannon Rapid index push-down condition check
- @return ICP_NO_MATCH, ICP_MATCH, or ICP_OUT_OF_RANGE */
-ICP_RESULT
-shannon_rapid_index_cond(ha_rapid *h) /*!< in/out: pointer to ha_rapid */
-{
-  DBUG_TRACE;
-
-  assert(h->pushed_idx_cond);
-  assert(h->pushed_idx_cond_keyno != MAX_KEY);
-
-  if (h->end_range && h->compare_key_icp(h->end_range) > 0) {
-    /* caller should return HA_ERR_END_OF_FILE already */
-    return ICP_OUT_OF_RANGE;
-  }
-
-  return h->pushed_idx_cond->val_int() ? ICP_MATCH : ICP_NO_MATCH;
-}
 ```
 
+`index_flags()` is per index and fail-closed: it returns 0 for a partitioned
+table (partitioned Rapid index execution is not implemented yet), for an index
+without a compiled ART descriptor, or when the ART is missing. Ordered flags
+(`HA_READ_PREV | HA_READ_ORDER | HA_READ_RANGE`) are added only when the
+descriptor reports `supports_ordered_access()`, and the result is intersected with
+the primary handler's flags.
 
-### 1.4 Storage Interface Of Rapid
-Rapid Engine handler provides an interface to SQL layer. in this impl full table scan, `rnd_next` and index table scan, `index_read`, `index_next`. 
-And, we also support ICP in rapid engine.
+Rapid does not implement handler-level Index Condition Pushdown
+(`HA_DO_INDEX_COND_PUSHDOWN` is not advertised and `idx_cond_push()` is not
+overridden). Predicates are instead translated into `Imcs::Predicate` objects and
+pushed into the scan by the optimizer's `PredicatePushDown` rule (§6.3), where they
+are evaluated per batch against the CUs.
 
-```
-class ha_rapid : public handler {
-  ...
-}
-```
-
-### 1.5 Load/Unload Table in Secondary Engine.
-The first step of using rapid is to load InnoDB tables into rapid by executing `alter table xxx secondary_load` coammand. When this commande executed, it will invoke the following code in `ha_shannon_rapid.cc`.
-```
-int ha_rapid::load_table(const TABLE &table_arg) {
-
-```
-In `ha_rapid::load_table`, at first, to check whether this table has been loaded into or not. If it's, then return, Otherwise, do loading.
-```
-  if (shannon_loaded_tables->get(table_arg.s->db.str, table_arg.s->table_name.str) != nullptr) {
-    std::ostringstream err;
-    err << table_arg.s->db.str << "." <<table_arg.s->table_name.str << " already loaded";
-    my_error(ER_SECONDARY_ENGINE_LOAD, MYF(0), err.str().c_str());
-    return HA_ERR_GENERIC;
-  }
-```
-
-After that to check type of every field is supported or not.
-```
-  for (uint idx =0; idx < table_arg.s->fields; idx ++) {
-    Field* key_field = *(table_arg.field + idx);
-    if (!Utils::Util::is_support_type(key_field->type())) {
-      std::ostringstream err;
-      err << key_field->field_name << " type not allowed";
-      my_error(ER_SECONDARY_ENGINE_LOAD, MYF(0), err.str().c_str());
-      return HA_ERR_GENERIC;
-    }
-  }
-```
-In 3rd step, it constructs the Primary key, which used as a Key for ART index. Before this, to check the loading table has a primary key or not. The rapid need a primary key built.
-
-To check primary key missing or not, and the primary key MUST be NOT `secondary exclusive`.
-```
-  context.m_extra_info.m_keynr = 0;
-  auto key = (table_arg.key_info + 0);
-  for (uint keyid =0; keyid < key->user_defined_key_parts; keyid++) {
-    if (key->key_part[keyid].field->is_flag_set(NOT_SECONDARY_FLAG)) {
-      my_error(ER_RAPID_DA_PRIMARY_KEY_CAN_NOT_HAVE_NOT_SECONDARY_FLAG, MYF(0),
-               table_arg.s->db.str, table_arg.s->table_name.str);
-      return HA_ERR_GENERIC;
-    }
-  }
-```
-
-At final step, do innodb table scan to get each of rows, and write it into the corresponding Cus.
-
-```
-  while ((tmp = table_arg.file->ha_rnd_next(table_arg.record[0])) != HA_ERR_END_OF_FILE) {
-   /*** ha_rnd_next can return RECORD_DELETED for MyISAM when one thread is reading and another deleting
-    without locks. Now, do full scan, but multi-thread scan will impl in future. */
-    if (tmp == HA_ERR_KEY_NOT_FOUND) break;
-
-    auto offset {0};
-    memset(context.m_extra_info.m_key_buff.get(), 0x0, key->key_length);
-    for (uint key_partid = 0; key_partid < key->user_defined_key_parts; key_partid++) {
-      memcpy(context.m_extra_info.m_key_buff.get() + offset,
-             key->key_part[key_partid].field->field_ptr(),
-             key->key_part[key_partid].store_length);
-      offset += key->key_part[key_partid].store_length;
-    }
-    context.m_extra_info.m_key_len = offset;
-
-    uint32 field_count = table_arg.s->fields;
-    Field *field_ptr = nullptr;
-    uint32 primary_key_idx [[maybe_unused]] = field_count;
-
-    context.m_trx = thd_to_trx(m_rpd_thd);
-    field_ptr = *(table_arg.field + field_count); //ghost field.
-    if (field_ptr && field_ptr->type() == MYSQL_TYPE_DB_TRX_ID) {
-      context.m_extra_info.m_trxid = field_ptr->val_int();
-    }
-
-    if (context.m_trx->state == TRX_STATE_NOT_STARTED) {
-      assert (false);
-    }
-    //will used rowid as rapid pk.
-    //if (imcs_instance->write_direct(&context, field_ptr)) {
-    if (imcs_reader->write(&context, const_cast<TABLE*>(&table_arg)->record[0])) {
-      table_arg.file->ha_rnd_end();
-      imcs_instance->delete_all_direct(&context);
-      my_error(ER_SECONDARY_ENGINE_LOAD, MYF(0), table_arg.s->db.str,
-               table_arg.s->table_name.str);
-      return HA_ERR_GENERIC;
-    }
-    ha_statistic_increment(&System_status_var::ha_read_rnd_count);
-    m_rpd_thd->inc_sent_row_count(1);
-    if (tmp == HA_ERR_RECORD_DELETED && !thd->killed) continue;
-  }
-```
-
-If `alter table xxx secondary_unload` executed, all the loaded data will be erased from rapid engine. 
-```
-int ha_rapid::unload_table(const char *db_name, const char *table_name,
-                          bool error_if_not_loaded) {
-  DBUG_TRACE;
-  if (error_if_not_loaded &&
-      shannon_loaded_tables->get(db_name, table_name) == nullptr) {
-    my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0),
-             "Table is not loaded on a secondary engine");
-    return HA_ERR_GENERIC;
-  }
-  
-  ShannonBase::Imcs::Imcs* imcs_instance = ShannonBase::Imcs::Imcs::get_instance();
-  assert(imcs_instance);
-  RapidContext context;
-  context.m_current_db = std::string(db_name);
-  context.m_current_table = std::string(table_name);
-
-  if (auto ret = imcs_instance->delete_all_direct(&context)) {
-    return ret;
-  }
-  shannon_loaded_tables->erase(db_name, table_name);
-  return 0;
-}
-```
-
-### 1.6 Local dictionary
-Each of Cus has a local dictionary, which is used to keep a dictionary of compressed string. In rapid, we dont store the string or text natviely, just 
-using a double type id instead.
-
-In loading table stage, a text or string value of a field will be processed by local dictionar instance to process via invoking `Dictionary::store.
-it returns an double value as string value's id, and this id stored in rapid.
-
-In reading table stage, we get the string text by its id via location dictionary. Before using local dictionary process it, all string texts are compressed via `zstd` or `lz4`, etc according its field encoding type.
-
-```
-  std::string comment(field->comment.str);
-  std::transform(comment.begin(), comment.end(), comment.begin(), ::toupper);
-  if (std::regex_search(comment.c_str(), column_encoding_patt)) {
-    if (comment.find("SORTED") != std::string::npos)
-      m_header->m_encoding_type = Compress::Encoding_type::SORTED;
-    else if (comment.find("VARLEN") != std::string::npos)
-      m_header->m_encoding_type = Compress::Encoding_type::VARLEN;
-  } else
-    m_header->m_encoding_type = Compress::Encoding_type::NONE;
-  m_header->m_local_dict =
-      std::make_unique<Compress::Dictionary>(m_header->m_encoding_type);
-```
+`records()` is a **result-producing** path, not a cost estimate: `SELECT COUNT(*)`
+becomes `AccessPath::UNQUALIFIED_COUNT` → `UnqualifiedCountIterator` →
+`ha_records()` → `ha_rapid::records()`. It therefore binds the statement snapshot and
+waits for the propagation watermark, so committed-but-not-yet-applied DML cannot make
+the count short. `records_in_range()` remains an estimate and may delegate to the
+primary handler.
 
 # 4 AutoML
-## 4.1 System procedures, `sys.ml_xxx`
-In ShannonBase, we support several MLs.
-In `${source_code_dir}/scripts/sys_schema/procedures` folder, we added some system procedures, and which will be added into `sys.xxx` after mysql initialization.
 
-Taking `sys.ML_train` as an instance
-```
+## 4.1 System procedures, `sys.ml_xxx`
+
+In `${source_code_dir}/scripts/sys_schema/procedures` we ship the HeatWave-compatible
+ML and GenAI routines. They are installed into `sys` during initialization.
+
+| Routine | Kind | Purpose |
+| --- | --- | --- |
+| `sys.ML_TRAIN` | procedure | Train a model from a labeled table |
+| `sys.ML_MODEL_LOAD` / `ML_MODEL_UNLOAD` | procedure | Load/unload a model into the session |
+| `sys.ML_MODEL_IMPORT` / `ML_MODEL_EXPORT` | procedure | Move a model in/out of a model catalog |
+| `sys.ML_MODEL_ACTIVE` | procedure | List active models |
+| `sys.ML_SCORE` | procedure | Score a model on a table (accuracy, etc.) |
+| `sys.ML_PREDICT_TABLE` | procedure | Batch prediction into a table |
+| `sys.ML_EXPLAIN` / `ML_EXPLAIN_TABLE` | procedure | Explanation for a table |
+| `sys.ML_EMBED_TABLE` | procedure | Batch embedding into a table |
+| `sys.ML_GENERATE_TABLE` | procedure | Batch LLM generation into a table |
+| `sys.ML_RAG` / `ML_RAG_TABLE` | procedure | Retrieval-augmented generation |
+| `sys.ML_RETRIEVE_SCHEMA_METADATA` | procedure | Schema metadata used by NL↔SQL |
+| `sys.nl_sql` | procedure | Natural language → SQL (optionally executed) |
+
+Example — `sys.ML_TRAIN` wraps the native function and manages the per-user catalog
+schema:
+
+```sql
 DROP PROCEDURE IF EXISTS sys.ml_train;
 DELIMITER $$
 
 CREATE PROCEDURE sys.ml_train (
-        IN in_table_name VARCHAR(64), IN in_target_name VARCHAR(64), IN in_option JSON, IN in_model_handle VARCHAR(64)
-    )
+        IN in_table_name VARCHAR(64), IN in_target_name VARCHAR(64),
+        IN in_option JSON, IN in_model_handle VARCHAR(64))
     COMMENT '
 Description
 -----------
-
-Run the ML_TRAIN routine on a labeled training dataset to produce a trained machine learning model.
-
+Run the ML_TRAIN routine on a labeled training dataset to produce a trained model.
 Parameters
 -----------
-in_table_name (VARCHAR(64)):
-  fully qualified name of the table containing the training dataset.
-in_target_name (VARCHAR(64)):
-  name of the column in \'table_name\' representing the target, i.e. ground truth values (required for some tasks)
-in_option (JSON)
-  optional training parameters as key-value pairs in JSON format.
-    1: The most important parameter is \'task\', which specifies the ML task to be performed (if not specified, \'classification\' is assumed)
-    2: Other parameters allow finer-grained control on the training task
-in_model_handle (VARCHAR(64))
-   user-defined session variable storing the ML model handle for the duration of the connection
+in_table_name     fully qualified training table
+in_target_name    ground-truth column (required for supervised tasks)
+in_option         JSON: task, and model/training parameters
+in_model_handle   user variable that receives the model handle
 Example
 -----------
 mysql> SET @iris_model = \'iris_manual\';
-mysql> CALL sys.ML_TRAIN(\'ml_data.iris_train\', \'class\', 
-          JSON_OBJECT(\'task\', \'classification\'), 
-          @iris_model);
-...    
+mysql> CALL sys.ML_TRAIN(\'ml_data.iris_train\', \'class\',
+          JSON_OBJECT(\'task\', \'classification\'), @iris_model);
 '
     SQL SECURITY INVOKER
     NOT DETERMINISTIC
     CONTAINS SQL
 BEGIN
-    DECLARE v_error BOOLEAN DEFAULT FALSE;
-    DECLARE v_user_name VARCHAR(64);
-    DECLARE v_db_name_check VARCHAR(64);
-    DECLARE v_sys_schema_name VARCHAR(64);
-    DECLARE v_db_err_msg TEXT;
-
-    DECLARE v_train_obj_check INT;
-    DECLARE v_train_schema_name VARCHAR(64);
-    DECLARE v_train_table_name VARCHAR(64);
-
-    SELECT SUBSTRING_INDEX(CURRENT_USER(), '@', 1) INTO v_user_name;  
+    SELECT SUBSTRING_INDEX(CURRENT_USER(), '@', 1) INTO v_user_name;
     SET v_sys_schema_name = CONCAT('ML_SCHEMA_', v_user_name);
-  
-    SELECT SCHEMA_NAME INTO v_db_name_check
-      FROM INFORMATION_SCHEMA.SCHEMATA
-    WHERE SCHEMA_NAME = v_sys_schema_name;
-
-    IF v_db_name_check IS NULL THEN
-        SET @create_db_stmt = CONCAT('CREATE DATABASE ', v_sys_schema_name, ';');
-        PREPARE create_db_stmt FROM @create_db_stmt;
-        EXECUTE create_db_stmt;
-        DEALLOCATE PREPARE create_db_stmt;
-
-        SET @create_tb_stmt = CONCAT(' CREATE TABLE ', v_sys_schema_name, '.MODEL_CATALOG(
-                                        MODEL_ID INT NOT NULL AUTO_INCREMENT,
-                                        MODEL_HANDLE VARCHAR(255),
-                                        MODEL_OBJECT JSON,
-                                        MODEL_OWNER VARCHAR(64),
-                                        BUILD_TIMESTAMP TIMESTAMP,
-                                        TARGET_COLUMN_NAME VARCHAR(64),
-                                        TRAIN_TABLE_NAME VARCHAR(255),
-                                        MODEL_OBJECT_SIZE INT,
-                                        MODEL_TYPE  VARCHAR(64),
-                                        TASK  VARCHAR(64),
-                                        COLUMN_NAMES VARCHAR(1024),
-                                        MODEL_EXPLANATION NUMERIC,
-                                        LAST_ACCESSED TIMESTAMP,
-                                        MODEL_METADATA JSON,
-                                        NOTES VARCHAR(1024),
-                                        PRIMARY KEY (MODEL_ID));');
-        PREPARE create_tb_stmt FROM @create_tb_stmt;
-        EXECUTE create_tb_stmt;
-        DEALLOCATE PREPARE create_tb_stmt;
-    END IF;
-
-    SELECT SUBSTRING_INDEX(in_table_name, '.', 1) INTO v_train_schema_name;
-    SELECT SUBSTRING_INDEX(in_table_name, '.', -1) INTO v_train_table_name;
-    
-    SELECT COUNT(*) INTO v_train_obj_check
-    FROM INFORMATION_SCHEMA.TABLES
-    WHERE TABLE_SCHEMA = v_train_schema_name AND TABLE_NAME = v_train_table_name;
-    IF v_train_obj_check = 0 THEN
-        SET v_db_err_msg = CONCAT(in_table_name, ' does not exists.');
-        SIGNAL SQLSTATE 'HY000'
-            SET MESSAGE_TEXT = v_db_err_msg;
-    END IF;
-  
-    SELECT COUNT(COLUMN_NAME) INTO v_train_obj_check
-    FROM INFORMATION_SCHEMA.COLUMNS
-    WHERE TABLE_SCHEMA = v_train_schema_name AND TABLE_NAME = v_train_table_name AND COLUMN_NAME = in_target_name;
-    IF v_train_obj_check = 0 THEN
-        SET v_db_err_msg = CONCAT(in_target_name, ' does not exists.');
-        SIGNAL SQLSTATE 'HY000'
-            SET MESSAGE_TEXT = v_db_err_msg;
-    END IF;
-    SELECT ml_train(in_table_name, in_target_name, in_option, in_model_handle) INTO v_train_obj_check;
-    IF v_train_obj_check != 0 THEN
-        SET v_db_err_msg = CONCAT('ML_TRAIN failed.');
-        SIGNAL SQLSTATE 'HY000'
-            SET MESSAGE_TEXT = v_db_err_msg;
-    END IF; 
+    -- creates ML_SCHEMA_<user>.MODEL_CATALOG when missing
+    -- validates table/column existence, then:
+    SELECT ml_train(in_table_name, in_target_name, in_option, in_model_handle)
+      INTO v_train_obj_check;
 END$$
 DELIMITER ;
 ```
-Besides, system procedures added, some system SQL functions also added, which used to invoke ML functions to perform the ML tasks.
+
+`MODEL_CATALOG` stores `MODEL_HANDLE`, `MODEL_OBJECT`, owner, target column, training
+table, task, column names, explanation and metadata; model objects are chunked when
+they exceed the row size.
 
 ## 4.2 System SQL functions
-In ShannonBase, it added some system internal functions, such as `ml_train`. In `item_func.cc`, some functions are added. 
+
+The SQL surface is a set of native `Item` functions. They are registered in
+`sql/item_create.cc`:
+
+```cpp
+{"ML_MODEL_ACTIVE",         SQL_FN_ODD(Item_func_ml_active, 1, 2)},
+{"ML_MODEL_TRAIN",          SQL_FN_V_LIST(Item_func_ml_train, 5, 6)},
+{"ML_SESSION_IN_TRANSACTION", SQL_FN(Item_func_ml_session_in_transaction, 0)},
+{"ML_MODEL_LOAD",           SQL_FN(Item_func_ml_model_load, 1)},
+{"ML_MODEL_UNLOAD",         SQL_FN(Item_func_ml_model_unload, 1)},
+{"ML_MODEL_IMPORT",         SQL_FN(Item_func_ml_model_import, 3)},
+{"ML_MODEL_SCORE",          SQL_FN_V_LIST(Item_func_ml_score, 5, 6)},
+{"ML_MODEL_PREDICT_ROW",    SQL_FN_ODD(Item_func_ml_predicte_row, 3, MAX_ARGLIST_SIZE)},
+{"ML_MODEL_PREDICT_TABLE",  SQL_FN_V_LIST(Item_func_ml_predicte_table, 3, 4)},
+{"ML_MODEL_EXPLAIN",        SQL_FN_V_LIST(Item_func_ml_explain, 3, 4)},
+{"ML_MODEL_EXPLAIN_ROW",    SQL_FN_V_THD(Item_func_ml_explain_row, 2, 3)},
+{"ML_MODEL_EXPLAIN_TABLE",  SQL_FN_V_LIST(Item_func_ml_explain_table, 3, 4)},
+{"ML_MODEL_EMBED_ROW",      SQL_FN_V_LIST(Item_func_ml_embed_row, 1, 2)},
+{"ML_MODEL_EMBED_TABLE",    SQL_FN_V_LIST(Item_func_ml_embed_table, 2, 3)},
+{"ML_MODEL_GENERATE",       SQL_FN_V_LIST(Item_func_ml_generate, 1, 2)},
+{"ML_MODEL_GENERATE_TABLE", SQL_FN_V_LIST(Item_func_ml_generate_table, 2, 3)},
+{"ML_MODEL_LIST",           SQL_FN_V_THD(Item_func_ml_model_list, 0, 0)},
 ```
-static const std::pair<const char *, Create_func *> func_array[] = {
-    {"ABS", SQL_FN(Item_func_abs, 1)},
-    {"ACOS", SQL_FN(Item_func_acos, 1)},
-    ...
-    {"MD5", SQL_FN(Item_func_md5, 1)},
-    {"ML_TRAIN", SQL_FN_V_LIST(Item_func_ml_train, 3, 4)},
-    {"ML_MODEL_LOAD", SQL_FN_LIST(Item_func_ml_model_load, 3)},
-    {"ML_MODEL_UNLOAD", SQL_FN_LIST(Item_func_ml_model_unload, 2)},
-    {"ML_MODEL_IMPORT", SQL_FN_LIST(Item_func_ml_model_import, 4)},
-    {"ML_SCORE", SQL_FN_V_LIST(Item_func_ml_score, 5, 6)},
-    {"ML_PREDICT_ROW", SQL_FN_LIST(Item_func_ml_predicte_row, 2)},
-    {"ML_PREDICT_TABLE", SQL_FN_V_LIST(Item_func_ml_predicte_table, 3, 4)},
-    {"ML_EXPLAIN", SQL_FN_V_LIST(Item_func_ml_explain, 3, 4)},
-    {"ML_EXPLAIN_ROW", SQL_FN_V_LIST(Item_func_ml_explain_row, 2, 3)},
-    {"ML_EXPLAIN_TABLE", SQL_FN_V_LIST(Item_func_ml_explain_table, 3, 4)},
-    {"MONTHNAME", SQL_FN(Item_func_monthname, 1)},
-    {"NAME_CONST", SQL_FN(Item_name_const, 2)},
-    ...
-```
-and in `item_func.xx`, the implementations are in these two files.
+
+Implementations live in `sql/item_func.cc` / `item_strfunc.h` / `item_json_func.h`
+and call into the `ml/` module:
+
+| Module | Class(es) | Notes |
+| --- | --- | --- |
+| `ml/auto_ml.*` | `Auto_ML` | Catalog, model lifecycle, routing to algorithms |
+| `ml/ml_classification.*`, `ml_regression.*` | classification/regression | LightGBM and ONNX models |
+| `ml/ml_anomaly_detection.*`, `ml_forecasting.*`, `ml_recommendation.*`, `ml_topic_modeling.*` | task handlers | `task` option selects them |
+| `ml/ml_embedding.*` | `ML_embedding_row`, `ML_embedding_table` | sentence-transformers (`all-MiniLM-L12-v2`, `multilingual-e5-small`) |
+| `ml/ml_generate.*` | `ML_generate_row`, `ML_generate_table` | LLM generation with masking |
+| `ml/ml_explanation.h` | explanation models | `ML_EXPLAIN*` |
+| `storage/rapid_engine/ml/query_arbitrator.*` | `Query_arbitrator` | Offload decision (see §6.2) |
+| `ml/infra_component/*` | tokenizer, MiniLM, `TextGenerator` (ONNX), `OllamaGenerator`, `PIIDetector`, model detector, KV cache | Runtime pieces |
+
+## 4.3 Model catalog and lifecycle
+
+- A model is identified by a **handle** (a session variable name) and stored as a
+  row (or chunked rows) in `ML_SCHEMA_<user>.MODEL_CATALOG`.
+- `ML_MODEL_LOAD` makes a handle usable in the session; the batched-predict path
+  caches the booster, so repeated predictions do not reload the model.
+- `ML_MODEL_IMPORT` / `ML_MODEL_EXPORT` move models between catalogs and files;
+  non-ASCII model paths are supported.
+- `ML_MODEL_ACTIVE` lists loaded/active models in the current session.
+- ONNX Runtime selects CPU or GPU at load time from the host probe; the packaged
+  runtime is required and covers generation, embeddings, PII detection and the
+  query-routing classifier.
+- `ML_SESSION_IN_TRANSACTION()` exists so callers (and the agent) can check whether
+  a session is inside an explicit transaction before running catalog DDL.
 
 # 5 Populating the changes from InnoDB to Rapid
-As a htap database, ShannonBase has abilitiy of populating the changes in innodb to rapid in real-time, which makes it can do real time analytical workloads.
 
-Shannonbase use redo log to achieve this population. When a transaction do `commit`, it will write some redo logs. Therefore, we can have a copy of this redo log, and then parse it to apply these changes to rapid engine.
+As an HTAP database, ShannonBase must populate changes from InnoDB to Rapid in
+real time. Rapid is not fed by its own row WAL: the **source of truth is the MySQL
+binlog**, and the capture path is a pre-commit notification.
 
-Base the idea of above, we use a circular ring buffer to store these redo log. Only, the redo logs of `insert`, `delete`, and `update` operation will be stored into ring buffer. 
+## 5.1 Two propagation modes
 
-A backgroud thread will be launched after `alter table xxx secondary_load` statement executed. And, it will be stopped when all loaded tables are unloaded from rapid engine.
-
-If you want to know the status info of rapid engine, you can use `show engine innodb status` to list all informations including rapid engine. Here, we dont split rapid engine status information from innodb's because rapid is a sub-engine of innodb. The innodb engine is primary engine, the rapid is secondary one.
-![image](https://github.com/Shannon-Data/ShannonBase/assets/143588379/a718787d-7885-4849-92ce-cea3b0d94b9e)
-
-## 5.1 Change Propagation Buffer.
-
-we incorporate a unordered_map to store the new comming innodb redo log records with its start lsn.
-```
-std::unordered_map<uint64_t, mtr_log_rec> sys_pop_buff;
+```sql
+SHOW VARIABLES LIKE 'rapid_change_propagation_mode';   -- CAPTURE | COMMITTED_BINLOG
 ```
 
-## 5.2 Background Thread
-A new backgroup thread employed to monitor the change propagation buffer. when a new redo log record comes, it will wake up and start to process this redo log by launching a new worker thread to process, then waitting for the result of processing. After that it wil hibernate 200ms or the event comes.
+| Mode | Producer | Visibility |
+| --- | --- | --- |
+| `CAPTURE` (default) | InnoDB DML notify hooks (`NotifyAfterInsert/Update/Delete`) hand over row images before commit; the worker applies them and the source transaction outcome decides commit or undo | Lowest latency, uses the source transaction's ReadView |
+| `COMMITTED_BINLOG` | A background binlog reader decodes **committed** source transactions and produces the same row-image records | Reads only committed data; requires a usable binlog configuration (`binlog_order_commits=ON`, etc.) |
 
-in `populate.cpp`, the implementation of this thread be given. `parse_log_func_main` is the thread function.
-```
-static void parse_log_func_main(log_t *log_ptr) {
-  // here we have a notifiyer, start pop. ref: https://dev.mysql.com/doc/heatwave/en/mys-hw-change-propagation.html
-  while (srv_shutdown_state.load(std::memory_order_acquire) == SRV_SHUTDOWN_NONE &&
-         sys_pop_started.load(std::memory_order_acquire)) {
-    auto stop_condition = [&](bool wait) {
-      if (sys_pop_data_sz.load(std::memory_order_acquire) >= SHANNON_POPULATION_HRESHOLD_SIZE) {
-        return true;
-      }
+Both produce `Source::COPY_INFO` row images and are distinguished by
+`CopyInfoRecord::mode` (`CopyInfoMode::NOTIFICATION` or `COMMITTED_BINLOG`). The mode
+cannot be switched while tables are loaded or propagation is active
+(`rpd_change_propagation_mode_validate()`), and the legacy
+`rapid_propagation_mode` (`DIRECT_NOTIFICATION` / `REDO_LOG_PARSE` / `HYBRID`) is kept
+only as a deprecated selector.
 
-      if (unlikely(wait)) {
-        os_event_set(log_sys->rapid_events[0]);
-        return true;
-      }
-      return false;
-    };
+Nothing here depends on parsing InnoDB redo for correctness; notifications and
+transaction outcomes are volatile, so a restart always either restores a checkpoint
+plus binlog replay or reloads from InnoDB (§11).
 
-    // waiting until the 200ms reached or the incomming data in buffer more than 64MB.
-    os_event_wait_for(log_ptr->rapid_events[0], MAX_LOG_POP_SPINS, std::chrono::microseconds{MAX_WAIT_TIMEOUT},
-                      stop_condition);
-    os_event_reset(log_sys->rapid_events[0]);
+## 5.2 Capture path
 
-    // thread stopped.
-    if (unlikely(!sys_pop_started.load(std::memory_order_acquire))) break;
-
-    // pop buffer is empty, then re-check the condtion.
-    if (likely(sys_pop_buff.empty())) continue;
-
-    // we only use a half of threads to do propagation.
-    std::vector<std::future<uint64_t>> results;
-    size_t thread_num = std::thread::hardware_concurrency() / 2;
-    thread_num = (thread_num > sys_pop_buff.size()) ? sys_pop_buff.size() : thread_num;
-    auto curr_iter = sys_pop_buff.begin();
-    for (size_t counter = 0; counter < thread_num; counter++) {
-      mutex_enter(&log_sys->rapid_populator_mutex);
-      byte *from_ptr = curr_iter->second.data.get();
-      auto size = curr_iter->second.size;
-
-      // using std thread, not IB_thread, ib_thread has not interface to thread func ret.
-      results.emplace_back(
-          std::async(std::launch::async, parse_mtr_log_worker, curr_iter->first, from_ptr, from_ptr + size, size));
-      curr_iter++;
-      mutex_exit(&log_sys->rapid_populator_mutex);
-    }
-
-    for (auto &res : results) {  // gets the result from worker thread.
-      auto ret_lsn = res.get();
-      if (!ret_lsn) {  // propagation failure occure.
-        std::stringstream error_message;
-        error_message << "Propagation thread occur errors, it makes loaded data to be stale"
-                      << ". Please unload loaded tables, and then load tables again manually.";
-        push_warning(current_thd, Sql_condition::SL_WARNING, errno, error_message.str().c_str());
-      }
-
-      mutex_enter(&log_sys->rapid_populator_mutex);
-      auto iter = sys_pop_buff.find(ret_lsn);
-      ut_a(iter != sys_pop_buff.end());
-      sys_pop_data_sz.fetch_sub(iter->second.size);
-      sys_pop_buff.erase(ret_lsn);
-      mutex_exit(&log_sys->rapid_populator_mutex);
-    }
-
-    sys_rapid_loop_count++;
-  }
-
-  sys_pop_started.store(false, std::memory_order_seq_cst);
-}
-```
-```
-static uint64_t parse_mtr_log_worker(uint64_t start_lsn, const byte *start, const byte *end, size_t sz) {
-  THD *log_pop_thread_thd{nullptr};
-  if (current_thd == nullptr) {
-    my_thread_init();
-    log_pop_thread_thd = create_internal_thd();
-    if (!log_pop_thread_thd) {
-      my_thread_end();
-      return start_lsn;
-    }
-  }
-
-#if !defined(_WIN32)  // here we
-  pthread_setname_np(pthread_self(), "rapid_log_wkr");
-#else
-  SetThreadDescription(GetCurrentThread(), L"rapid_log_wkr");
-#endif
-  LogParser parse_log;
-
-  Rapid_load_context context;
-  auto parsed_bytes = parse_log.parse_redo(&context, const_cast<byte *>(start), const_cast<byte *>(end));
-  ut_a(parsed_bytes == sz);
-
-  if (log_pop_thread_thd) {
-    my_thread_end();
-    destroy_internal_thd(log_pop_thread_thd);
-    log_pop_thread_thd = nullptr;
-  }
-
-  return (parsed_bytes == sz) ? start_lsn : 0;
-}
-```
-
-in `Populator::start_change_populate_threads`, we start this background thread.
-```
-void Populator::start_change_populate_threads() {
-  if (!Populator::log_pop_thread_is_active() && shannon_loaded_tables->size()) {
-    srv_threads.m_change_pop = os_thread_create(rapid_populate_thread_key, 0, parse_log_func_main, log_sys);
-    ShannonBase::Populate::sys_pop_started = true;
-    srv_threads.m_change_pop.start();
-    assert(log_pop_thread_is_active());
-  }
-}
-```
-To use `end_change_populate_threads` to stop this background thread.
-```
-void Populator::end_change_populate_threads() {
-  if (Populator::log_pop_thread_is_active() && shannon_loaded_tables->size()) {
-    sys_pop_started.store(false, std::memory_order_seq_cst);
-    os_event_set(log_sys->rapid_events[0]);
-    srv_threads.m_change_pop.join();
-    sys_rapid_loop_count = 0;
-    ShannonBase::Populate::sys_pop_started = false;
-    assert(log_pop_thread_is_active() == false);
-  }
-}
-```
-The rules of change propagation buffer is as following:
-- Every 200ms.
-
-- When the change propagation buffer reaches its 64MB capacity.
-
-- When data updated by DML operations on the MySQL DB System are read by a subsequent HeatWave query.
-
-And, you can use the statement to check the status of that:
-```
-mysql> SELECT VARIABLE_VALUE
-          FROM performance_schema.global_status
-          WHERE VARIABLE_NAME = 'rapid_change_propagation_status';
-+----------------+
-| VARIABLE_VALUE |
-+----------------+
-| ON             |
-+----------------+
-```
-
-## 5.3 Adding the redo logs
-As we known, redo log will be written when transaction be commmitted. Therefore, if the redo log is `MLOG_REC_INSERT`, `MLOG_REC_DELETE` and `MLOG_REC_UPDATE_IN_PLACE`, we add these redo log records into the ring buffer, then start to process these redo log records.
-
-In `log_buffer_write` function, the redo log records firstly will be inserted into redo log buffer. And, at this point, we add our logic here, also making a copy of that.
-
-```
-lsn_t log_buffer_write(log_t &log, const byte *str, size_t str_len,
-                       lsn_t start_lsn) {
-  ut_ad(rw_lock_own(log.sn_lock_inst, RW_LOCK_S));
-  ...  
-    log_sync_point("log_buffer_write_before_memcpy");
-
-    /* This is the critical memcpy operation, which copies data
-    from internal mtr's buffer to the shared log buffer. */
-    std::memcpy(ptr, str, len);
-    auto type = mlog_id_t(*ptr & ~MLOG_SINGLE_REC_FLAG);
-    if (ShannonBase::Populate::Populator::log_pop_thread_is_active() &&
-        !recv_recovery_is_on()) {
-        ShannonBase::Populate::sys_population_buffer->writeBuff(str, len);
-    }
-  ... 
-```
-Here, `sys_population_buffer` is our defined ring buffer. After log records write up, it send a notification to change pop thread in `log_buffer_write_completed(...)`.
-```
-os_event_set(log.rapid_events[0]);
-```
-
-## 5.3 Parsing redo log
-`LogParser` is used to parse the redo log and apply the changes to rapid. the function entry is `uint LogParser::parse_redo(byte* ptr, byte* end_ptr)`.
-The format of redo log can be found at [redo log format](https://dev.mysql.com/doc/dev/mysql-server/latest/PAGE_INNODB_REDO_LOG_FORMAT.html).
-
-```
-uint LogParser::parse_multi_rec(byte *ptr, byte *end_ptr) {
-  ut_a(end_ptr >= ptr);
-  return (end_ptr - ptr);
-}
-// handle single mtr
-uint LogParser::parse_redo(byte* ptr, byte* end_ptr) {
+```cpp
 /**
- * after secondary_load command excuted, all the data read from data file. the last
- * checkpoint lsn makes all the data lsn is samller than it were written to data file.
-*/
-    if (ptr == end_ptr) {
-      return 0;
-    }
-
-    bool single_rec;
-    switch (*ptr) {
-#ifdef UNIV_LOG_LSN_DEBUG
-      case MLOG_LSN:
-#endif /* UNIV_LOG_LSN_DEBUG */
-      case MLOG_DUMMY_RECORD:
-        single_rec = true;
-        break;
-      default:
-        single_rec = !!(*ptr & MLOG_SINGLE_REC_FLAG);
-    }
-
-    return (single_rec) ?  parse_single_rec(ptr, end_ptr) :
-                           parse_multi_rec(ptr, end_ptr);
-}
+ * @brief Stamp the transaction identity on a change record and enqueue it for the
+ *        population worker.
+ *
+ * The record leaves this call carrying the real primary InnoDB creator id and
+ * commit_scn == 0, i.e. it enters Rapid MVCC as an ACTIVE notification version;
+ * the outcome published on primary COMMIT/ROLLBACK is what finalizes it.
+ */
+int EnqueueCopyInfo(THD *thd, change_record_buff_t &&record);
 ```
 
-`parse_cur_and_apply_insert_rec`, `parse_cur_and_apply_delete_rec` and `parse_cur_update_in_place_and_apply` are used to process `insert`, `delete` and `update` all three types of redo log.
+Flow:
 
-for more information about the these three functions, pls ref to the source code at: [implementation](https://github.com/Shannon-Data/ShannonBase/blob/main/storage/rapid_engine/populate/log_parser.cpp)
+1. `NotifyAfterInsert` / `NotifyAfterUpdate` / `NotifyAfterDelete`
+   (`ha_shannon_rapid.cc`) build a `change_record_buff_t` from the row images. UPDATE
+   capture carries both old and new images, plus off-page BLOB bytes; a detached
+   pre-image blob that is missing fails the record instead of building a key from
+   freed memory. A partitioning-column UPDATE becomes delete-old-partition +
+   insert-new.
+2. `RegisterCopyInfoParticipant(thd)` registers Rapid as a statement (and, for an
+   explicit transaction, a final transaction) participant.
+3. `EnqueueCopyInfo()` stamps the InnoDB creator transaction id and pushes the record
+   into the sharded ring buffer.
+
+The buffer is not one global `unordered_map` any more. It is a set of shards
+(`POP_SHARD_COUNT = 16`), each with its own lock/queue, plus an atomic byte counter
+for the lag threshold used by the offload decision.
+
+## 5.3 Source transaction outcomes
+
+Rapid cannot apply a pre-commit image and call it done: the source transaction may
+still roll back. `SourceTxnTracker` (`populate/log_dml_notification.h`) owns that
+handshake:
+
+```cpp
+class SourceTxnTracker final : public TransactionSubscriber {
+ public:
+  enum class Outcome : uint8_t { ACTIVE = 0, COMMITTED, ABORTED };
+
+  Registration register_change(THD *thd, table_id_t table_id);
+  Outcome get_outcome(Transaction::ID txn_id, uint64_t *commit_scn = nullptr);
+  void finalize_committed();
+
+  void on_transaction_commit(THD *thd, const BinlogPosition &position);
+  void on_transaction_rollback(THD *thd) override;
+  void quarantine_partial_rollback(THD *thd, const char *reason);
+};
+```
+
+- Synchronous state is keyed by `THD` while the statement/transaction is active;
+  asynchronous state is keyed by the captured InnoDB writer transaction id and may
+  outlive the THD-local `Transaction` facade.
+- A worker resolves the race explicitly: if the source already committed, the
+  record is applied and published; if it rolled back, the record is dropped.
+  Commit/rollback-wins-the-race outcomes are handled in `CopyInfoParser::apply_change()`.
+- `ROLLBACK TO SAVEPOINT` is a partial undo with no per-operation information in
+  `COPY_INFO`, so the table is quarantined
+  (`TransactionManager::quarantine_partial_rollback`) and queries fail with
+  “table has failed DML propagation and must be reloaded” until it is reloaded.
+- A failed post-commit Rapid write can never undo a committed source transaction.
+  It may only make the in-memory image unusable, which is why the table is fenced
+  instead of the source commit being failed.
+
+## 5.4 Queue, workers, change ids and watermarks
+
+`Populator` (`populate/log_populate.*`) owns the propagation threads:
+
+- `PopulatorImpl::write_impl()` is the ingestion entry; it returns early when no
+  table is loaded.
+- Workers are woken by new records or by a timer; each worker takes a batch, applies
+  it through `CopyInfoParser::apply_change()`, and reports the handled change id.
+- **Change ids are process-global.** A re-created per-table buffer restarts its
+  enqueued/applied counters at 0, so a captured `required_change_id` from an old
+  buffer generation is unreachable. Waiters must also check `Populator::active()` or
+  they spin forever once propagation stops.
+- A reader that must see all committed changes (a `COUNT(*)`, a query after
+  `SECONDARY_LOAD`, an unload) waits on `wait_table_applied_for(table_id,
+  required_change_id, wait_ms, buffer_generation)` and treats `BROKEN`/`GONE` as a
+  fence, not as “done”.
+- The load watermark (§3.2) makes a load idempotent with respect to queued records.
+
+Status surfaces for this machinery: the SQL-visible `rapid_change_propagation_status`,
+`rapid_pop_tables_in_progress` and `rapid_pop_data_remaining_bytes` (bytes still in
+the ring), plus the internal monitor metrics `pop_data_remaining_bytes` and
+`worker_pending_bytes` (bytes a worker has claimed but not yet swapped out) in
+`RapidMonitor::Metrics`.
+
+## 5.5 Applying a change
+
+`CopyInfoParser` converts a change record into IMCS operations:
+
+- `parse_and_apply_insert()` → `Table::insert_row()`.
+- `parse_and_apply_update()` → `Table::update_row()` with only the changed
+  columns. ART maintenance for a touched key is **candidate-based**, not
+  remove-then-insert: the new key is encoded, byte-identical keys are skipped, then
+  `retain_versioned_keys()` + `Index::insert()` publish the new candidate before the
+  row changes (insertion deduplicates `(key, rowid)` under the tree lock, so a retry
+  cannot create duplicates). Old candidates stay for rollback and older ReadViews;
+  readers compare a candidate's key against the selected row version, so a failed
+  update leaves only harmless, filtered candidates. The `Index::insert()` result is
+  checked — ART's legacy `nullptr` return is ambiguous between “rejected” and “key
+  was new”.
+- `parse_and_apply_delete()` → `Table::delete_row()`.
+
+Each record is validated first (`validate_record()`): row-image propagation must carry
+the real primary InnoDB creator id, and `commit_scn == 0` is a valid ACTIVE version.
+An apply failure that cannot be undone sets `permanent_failure`, and the table is
+quarantined rather than retried forever.
+
+## 5.6 Legacy redo-log parser (reserved)
+
+`populate/log_redolog.*` still contains a `LogParser` that walks `MLOG_REC_INSERT`,
+`MLOG_REC_DELETE` and `MLOG_REC_UPDATE_IN_PLACE` records. It is **not** a wired
+producer on this branch: `DIRECT_NOTIFICATION` (the notification path) is the active
+default, and `REDO_LOG_PARSE` / `HYBRID` are documented as reserved. Treat that file
+as reference material for a future redo-based producer, not as current behaviour.
 
 # 6 Intelligent Optimization and Vectorized Execution
-## 6.1 Architectural Overview
 
-Rapid Engine is a high-performance secondary storage engine within the ShannonBase database system, specifically designed for modern hybrid transactional/analytical processing (HTAP) environments. Through innovative intelligent offloading decision mechanisms and deep vectorized execution technology, it delivers exceptional performance for analytical workloads while maintaining full MySQL compatibility.
-
-## 6.2  Decision Mechanism: RapidOptimize
-Intelligent Offloading Decision Flow
-The RapidOptimize function serves as the core decision hub within MySQL's secondary engine framework, implementing a comprehensive three-tier decision process:
-```mermaid
-flowchart TD
-    A[SQL Query Request] --> B[MySQL Optimizer Generates Execution Plan]
-    B --> C{RapidOptimize Decision}
-    
-    subgraph C[Three-Tier Decision System]
-        C1{Engine Enablement Check}
-        C2{Data Freshness Check}
-        C3{Capability Support Check}
-        
-        C1 -- Disabled --> D[Fallback to Primary Engine]
-        C1 -- Enabled --> C2
-        C2 -- High Latency --> D
-        C2 -- Normal Latency --> C3
-        C3 -- Not Supported --> D
-        C3 -- Supported --> E[Execution Plan Rewrite]
-    end
-
-    E --> F[Vectorized Iterator Generation]
-    F --> G[Rapid Engine Execution]
-    G --> H[Result Return]
-    
-    D --> I[Primary Engine Execution]
-    I --> H
-```
-### 6.2.1 Key Technical Implementation
-```
-// Decision Core Code
-static bool RapidOptimize(OptimizeContext *context, THD *thd, LEX *lex) {
-  // Tier 1: Engine Enablement Check
-  if (thd->variables.use_secondary_engine == SECONDARY_ENGINE_OFF) {
-    return true; // Fallback to primary engine
-  }
-
-  // Tier 2: Data Synchronization Check
-  ulonglong too_much_pop_threshold = 
-      static_cast<ulonglong>(SHANNON_TO_MUCH_POP_THRESHOLD_RATIO * rpd_pop_buff_sz_max);
-  if (Populate::sys_pop_buff.size() > SHANNON_POP_BUFF_THRESHOLD_COUNT ||
-      Populate::sys_pop_data_sz > too_much_pop_threshold) {
-    return true; // Data not synchronized, fallback
-  }
-
-  // Tier 3: Execution Plan Rewrite
-  auto root_access_path = lex->unit->root_access_path();
-  JOIN *join = lex->unit->first_query_block()->join;
-  
-  // Deep traversal and execution plan rewrite
-  WalkAndRewriteAccessPaths(root_access_path, join, WalkAccessPathPolicy::ENTIRE_TREE,
-    [&](AccessPath *path, const JOIN *join) -> AccessPath * {
-      return OptimizeAndRewriteAccessPath(context, path, join);
-    });
-
-  // Regenerate vectorized iterators
-  lex->unit->release_root_iterator().reset();
-  auto new_root_iter = PathGenerator::CreateIteratorFromAccessPath(
-      thd, context, lex->unit->root_access_path(), join, true);
-
-  lex->unit->set_root_iterator(new_root_iter);
-  return false; // Use Rapid Engine
-}
-```
-## 6.3 Vectorized Execution System
-
-### 6.3.1 Columnar Storage Architecture
-```
-class ColumnChunk {
-private:
-  std::unique_ptr<uchar[]> m_cols_buffer;        // Column data buffer
-  std::unique_ptr<bit_array_t> m_null_mask;      // Null value bitmap
-  std::atomic<size_t> m_current_size;            // Current data volume
-  size_t m_chunk_size = SHANNON_VECTOR_WIDTH;    // Vectorization width
-  size_t m_field_width;                          // Field width
-  alignas(CACHE_LINE_SIZE) char m_padding;       // Cache line alignment
-
-public:
-  // Vectorized processing interface
-  bool add_batch(const std::vector<std::pair<const uchar *, size_t>> &data_batch,
-                 const std::vector<bool> &null_flags);
-  
-};
-```
-### 6.3.2 Adaptive Vectorized Iterator
-Modern data workloads are hybrid — they demand OLTP speed and OLAP-scale aggregation within the same SQL engine.
-Traditional MySQL aggregation is fundamentally row-based, optimized for correctness but limited in throughput.
-
-ShannonBase introduces the Vectorized Aggregate Iterator (v1) — a fully compatible, high-performance aggregation engine that processes data in columnar batches using SIMD acceleration and adaptive batch scheduling.
-
-This paper describes the design, architecture, and performance results of the module — part of ShannonBase’s mission to make AI-native, HTAP-ready SQL open and accessible.
-MySQL’s legacy aggregation flow:
-```
-while (source->Read() == 0)
-  aggregate_items();
-```
-
-This per-row model suffers from:
-
-- Excessive function call overhead (Field::val_*)
-
-- Cache inefficiency due to scattered memory access
-
-- Lack of SIMD or parallel execution
-
-- Poor scaling for analytical queries
-
-ShannonBase’s Vectorized Aggregate Iterator solves these issues by:
-
-- Converting row data into columnar batches (ColumnChunk)
-
-- Processing aggregations in vectorized form
-
-- Dynamically adapting batch size to CPU performance
-
-- Preserving 100% MySQL semantics (including rollup & null handling)
+## 6.1 Pipeline overview
 
 ```
-RowIterator(Source)
-   ↓
-Batch Loader (ReadRowsIntoCurrentBatch)
-   ↓
-ColumnChunk[]
-   ↓
-SIMD Aggregator (Sum / Count / Min / Max)
-   ↓
-Adaptive Batch Scheduler
-   ↓
-Group Output (rollup aware)
-
+parse ─→ MySQL optimize ─→ PrepareSecondaryEngine ─→ SecondaryEnginePrePrepareHook
+                                                          │ ML offload router
+                                                          ▼
+                    optimize_secondary_engine → RapidOptimize
+                                                          │ Optimizer rules
+                                                          │ plan → AccessPath
+                                                          ▼
+                              PathGenerator::CreateIteratorFromAccessPath
+                                                          ▼
+                        Vectorized* iterators (serial or morsel parallel)
 ```
 
-Component | Description
--- | --
-ColumnChunk | Columnar in-memory buffer with typed storage
-VectorizedAggregateIterator | Main execution iterator handling vectorized aggregation
-ColumnChunkOper | SIMD-ready aggregation primitives (Sum, Count, Min, Max)
-Adaptive Batch Controller | Dynamically adjusts batch size based on observed latency
-Fallback Path | Guarantees correctness for non-vectorizable aggregates (e.g., JSON, BLOB, UDFs)
+## 6.2 Offload decision
 
+The decision is spread over three hooks, in this order.
 
-ColumnChunk: A lightweight in-memory column buffer representing a single field for a batch.
-```
-class ColumnChunk {
- public:
-  // ctor
-  ColumnChunk(Field *mysql_fld, size_t size);
+**1. `PrepareSecondaryEngine`** (per statement) — hard preconditions (§2.3), then the
+resource admission and, in `COMMITTED_BINLOG` mode, the committed-binlog view pin:
 
-  // Destructor (default is fine since we use smart pointers)
-  virtual ~ColumnChunk() = default;
-
-  // Copy ctor operator
-  ColumnChunk(const ColumnChunk &other);
-
-  // Copy assignment operator
-  ColumnChunk &operator=(const ColumnChunk &other);
-
-  // Move constructor
-  ColumnChunk(ColumnChunk &&other) noexcept;
-
-  // Move assignment operator
-  ColumnChunk &operator=(ColumnChunk &&other) noexcept;
-
-  // set the indexth is null.
-  inline void set_null(size_t index) {
-    assert(m_null_mask.get());
-    assert(index < m_chunk_size);
-    ShannonBase::Utils::Util::bit_array_set(m_null_mask.get(), index);
-  }
-
-  // to tell indexth is null or not.
-  inline bool nullable(size_t index) const {
-    assert(m_null_mask.get());
-    assert(index < m_chunk_size);
-    return ShannonBase::Utils::Util::bit_array_get(m_null_mask.get(), index);
-  }
-
-  bool add(uchar *data, size_t length, bool null);
-  bool add_batch(const std::vector<std::pair<const uchar *, size_t>> &data_batch, const std::vector<bool> &null_flags);
-
-  // remove the last row data.
-  inline bool remove() {
-    if (m_current_size.load(std::memory_order_relaxed) == 0) return true;
-    m_current_size.fetch_sub(1, std::memory_order_acq_rel);
+```cpp
+if (configured_change_propagation_mode.load() == CopyInfoMode::COMMITTED_BINLOG) {
+  if (const char *error = CommittedBinlog::prepare_query(thd, lex, context->m_committed_binlog_scn)) {
+    SetSecondaryEngineOffloadFailedReason(thd, error);
     return true;
   }
+  context->m_committed_binlog_view = true;
+}
 
-  inline const uchar *data(size_t index) const {
-    assert(index < m_current_size.load(std::memory_order_relaxed));
-    return m_cols_buffer.get() + (index * m_field_width);
-  }
-
-  inline uchar *mutable_data(size_t index) {
-    assert(index < m_current_size.load(std::memory_order_relaxed));
-    return m_cols_buffer.get() + (index * m_field_width);
-  }
-
-  inline bool empty() const { return m_current_size.load(std::memory_order_relaxed) == 0; }
-
-  inline bool full() const { return m_current_size.load(std::memory_order_relaxed) >= m_chunk_size; }
-
-  inline size_t size() const { return m_current_size.load(std::memory_order_relaxed); }
-
-  inline size_t capacity() const { return m_chunk_size; }
-
-  inline size_t width() const { return m_field_width; }
-
-  inline size_t remaining() const { return m_chunk_size - m_current_size.load(std::memory_order_relaxed); }
-
-  inline enum_field_types field_type() const { return m_type; }
-
-  inline Field *source_field() const { return m_source_fld; }
-
-  void clear() {
-    m_current_size.store(0, std::memory_order_release);
-
-    if (m_null_mask) {
-      memset(m_null_mask.get()->data, 0x0, m_null_mask.get()->size);
-    }
-
-#ifndef NDEBUG
-    if (m_cols_buffer) {
-      std::memset((void *)m_cols_buffer.get(), 0, m_chunk_size * m_field_width);
-    }
-#endif
-  }
-
-  void resize(size_t new_size) {
-    assert(new_size <= m_chunk_size);
-    m_current_size.store(new_size, std::memory_order_release);
-  }
-
-  bool reserve(size_t additional_space) {
-    size_t current = m_current_size.load(std::memory_order_relaxed);
-    return (current + additional_space) <= m_chunk_size;
-  }
-
-  size_t compact();
-
-  struct MemoryUsage {
-    size_t data_buffer_bytes;
-    size_t null_mask_bytes;
-    size_t total_bytes;
-    double utilization_ratio;
-  };
-
-  MemoryUsage get_memory_usage() const {
-    MemoryUsage usage{};
-    usage.data_buffer_bytes = m_chunk_size * m_field_width;
-    usage.null_mask_bytes = (m_chunk_size + 7) / 8;
-    usage.total_bytes = usage.data_buffer_bytes + usage.null_mask_bytes + sizeof(*this);
-
-    size_t current = m_current_size.load(std::memory_order_relaxed);
-    usage.utilization_ratio = m_chunk_size > 0 ? static_cast<double>(current) / m_chunk_size : 0.0;
-
-    return usage;
-  }
-
-  inline ShannonBase::bit_array_t *get_null_mask() const { return m_null_mask.get(); }
-
- private:
-  inline void initialize_buffers();
-
-  void copy_from(const ColumnChunk &other);
-
-  void swap(ColumnChunk &other);
-
- private:
-  // source field.
-  Field *m_source_fld;
-
-  // data type in mysql.
-  enum_field_types m_type{MYSQL_TYPE_NULL};
-
-  size_t m_field_width{0};
-
-  // current rows number of this chunk.
-  std::atomic<size_t> m_current_size{0};
-
-  // VECTOR_WIDTH
-  size_t m_chunk_size{0};
-
-  // to keep the every column data in VECTOR_WIDTH count. the order is same with field order.
-  std::unique_ptr<uchar[]> m_cols_buffer{nullptr};
-
-  // null bitmap of all data in this Column Chunk.
-  std::unique_ptr<ShannonBase::bit_array_t> m_null_mask{nullptr};
-};
-```
-
-```
-class VectorizedTableScanIterator : public TableRowIterator {
-private:
-  // Performance monitoring metrics
-  struct PerformanceMetrics {
-    std::chrono::nanoseconds avg_batch_time;
-    size_t total_rows;
-    size_t total_batches;
-    double cache_hit_rate;
-  };
-
-  std::vector<ColumnChunk> m_col_chunks;     // Column chunk collection
-  size_t m_optimal_batch_size;               // Optimal batch size
-  size_t m_current_batch_size;               // Current batch size
-  PerformanceMetrics m_metrics;              // Performance metrics
-
-public:
-  int ReadNextBatch() {
-    auto start_time = std::chrono::high_resolution_clock::now();
-    
-    // Batch data reading
-    size_t read_cnt = 0;
-    int result = m_data_table->next_batch(m_batch_size, m_col_chunks, read_cnt);
-    
-    // Performance monitoring and adaptive adjustment
-    UpdatePerformanceMetrics(start_time);
-    AdaptBatchSize();
-    
-    return result;
-  }
-
-  void AdaptBatchSize() {
-    // Dynamic batch size adjustment based on historical performance
-    if (m_metrics.avg_batch_time > 50ms) {
-      m_batch_size = std::max(m_batch_size / 2, SHANNON_VECTOR_WIDTH);
-    } else if (m_metrics.avg_batch_time < 10ms) {
-      m_batch_size = std::min(m_batch_size * 2, m_optimal_batch_size * 4);
-    }
-  }
-};
-
-class VectorizedAggregateIterator final : public RowIterator {
- public:
-  VectorizedAggregateIterator(THD *thd, unique_ptr_destroy_only<RowIterator> source, JOIN *join,
-                              pack_rows::TableCollection tables, bool rollup, double expected_rows = 0.0);
-
-  ~VectorizedAggregateIterator() override = default;
-
-  bool Init() override;
-  int Read() override;
-  void SetNullRowFlag(bool is_null_row) override;
-  void StartPSIBatchMode() override;
-  void EndPSIBatchModeIfStarted() override;
-  void UnlockRow() override;
-
-  // Performance monitoring
-  struct VectorizationStats {
-    size_t total_batches_processed{0};
-    size_t total_rows_vectorized{0};
-    size_t traditional_fallbacks{0};
-    double avg_batch_processing_time_ms{0.0};
-    double total_vectorized_time_ms{0.0};
-    size_t cache_hits{0};
-    size_t cache_misses{0};
-  };
-
-  const VectorizationStats &GetStats() const { return m_stats; }
-
- private:
-  // Core members (identical to original AggregateIterator)
-  unique_ptr_destroy_only<RowIterator> m_source;
-  JOIN *m_join;
-  const bool m_rollup;
-  pack_rows::TableCollection m_tables;
-
-  // Keep original state machine
-  enum State {
-    READING_FIRST_ROW,
-    PROCESSING_CURRENT_GROUP,
-    LAST_ROW_STARTED_NEW_GROUP,
-    OUTPUTTING_ROLLUP_ROWS,
-    DONE_OUTPUTTING_ROWS
-  } m_state;
-
-  bool m_seen_eof;
-  table_map m_save_nullinfo;
-
-  int m_last_unchanged_group_item_idx;
-  int m_current_rollup_position;
-  String m_first_row_this_group;
-  String m_first_row_next_group;
-  int m_output_slice;
-
-  // Vectorization infrastructure
-  struct VectorizedGroupProcessor {
-    // Batch storage for current group
-    struct RowBatch {
-      std::vector<ColumnChunk> column_chunks;
-      size_t row_count{0};
-      size_t capacity{0};
-      bool initialized{false};
-
-      void clear() {
-        for (auto &chunk : column_chunks) {
-          chunk.clear();
-        }
-        row_count = 0;
-      }
-
-      bool full() const { return row_count >= capacity; }
-    };
-
-    RowBatch current_batch;
-
-    // Aggregate function analysis
-    struct AggregateInfo {
-      Item_sum *item;
-      Item_sum::Sumfunctype type;
-      Field *source_field;  // Primary field for this aggregate
-      bool vectorizable;
-      size_t field_index;  // Index in column chunks
-    };
-
-    std::vector<AggregateInfo> aggregate_infos;
-    bool can_vectorize_current_group{false};
-    bool analysis_complete{false};
-
-    // Performance state
-    size_t optimal_batch_size{1024};
-    double recent_processing_times[10]{0.0};
-    size_t time_index{0};
-
-    void reset() {
-      current_batch.clear();
-      can_vectorize_current_group = false;
-    }
-  };
-
-  VectorizedGroupProcessor m_vectorizer;
-  VectorizationStats m_stats;
-
-  // Configuration
-  size_t m_max_batch_size{4096};
-  size_t m_min_batch_size{64};
-  double m_target_batch_time_ms{10.0};
-  bool m_vectorization_enabled{true};
-
-  // Core processing methods
-  void SetRollupLevel(int level);
-  int ProcessCurrentGroupTraditional();
-  int ProcessCurrentGroupVectorized();
-
-  // Vectorization setup and analysis
-  void InitializeVectorization();
-  bool AnalyzeAggregatesForVectorization();
-  void SetupColumnChunks();
-  void UpdateBatchSizeFromPerformance(double processing_time_ms);
-
-  // Batch processing
-  int ReadRowsIntoCurrentBatch();
-  int ProcessVectorizedAggregates();
-  void RestoreFirstRowOfCurrentGroup();
-  void RestoreRowFromBatch(size_t row_idx, size_t agg_idx);
-
-  // Aggregate type handlers
-  int ProcessCountAggregates(const std::vector<size_t> &count_indices);
-  int ProcessSumAggregates(const std::vector<size_t> &sum_indices);
-  int ProcessMinMaxAggregates(const std::vector<size_t> &minmax_indices);
-  int ProcessAvgAggregates(const std::vector<size_t> &avg_indices);
-
-  // Utility methods
-  bool IsSimpleAggregate(Item_sum *item) const;
-  Field *GetPrimaryFieldForAggregate(Item_sum *item) const;
-  void LogPerformanceMetrics();
-};
-```
-
-## 6.4 Execution Plan Rewrite Technology
-### 6.4.1 Conversion Logic
-```AccessPath *OptimizeAndRewriteAccessPath(OptimizeContext *context, AccessPath *path, const JOIN *join) {
-  switch (path->type) {
-    case AccessPath::TABLE_SCAN: {
-      TABLE *table = path->table_scan().table;
-      bool can_vectorized = (table->file->stats.records >= SHANNON_VECTOR_WIDTH);
-      context->can_vectorized = can_vectorized;
-      
-      // Create vectorized table scan path
-      return AccessPathFactory::CreateTableScan(table, nullptr, 
-                                              table->s->is_secondary_engine() && can_vectorized);
-    }
-    
-    case AccessPath::HASH_JOIN: {
-      if (context->can_vectorized) {
-        // Create vectorized hash join
-        return AccessPathFactory::CreateHashJoin(path->hash_join().outer,
-                                               path->hash_join().inner,
-                                               true);
-      }
-      return path; // Keep original
-    }
-    
-    // Conversion logic for other operation types...
-  }
+if (const char *error = context->m_resource_scope.enter(thd, ResMgmt::WorkClass::AP, false)) {
+  SetSecondaryEngineOffloadFailedReason(thd, error);
+  my_error(ER_SECONDARY_ENGINE_PLUGIN, MYF(0), error);
+  return true;
 }
 ```
-> Complete Execution Flow
 
-1: Decision Phase
+**2. `SecondaryEnginePrePrepareHook`** (before MySQL picks its plan) — decides whether
+this query is a candidate at all. It picks one of three routers:
 
-* Query parsing and preliminary optimization
+```cpp
+if (!shannon_rpd_engine_cfg.dynamic_offloads || is_very_fast_query(thd))
+  return ML::Query_arbitrator::standard_cost_threshold_classifier(thd);
 
-* RapidOptimize three-tier decision making
+// Populator idle → decision tree on static features; otherwise normalise the
+// dynamic features (propagation lag, buffer pressure, ...) first.
+bool use_decision_tree = !Populate::Populator::active() ||
+                         (Populate::Populator::active() && Populate::pop_buff_empty());
+return use_decision_tree
+    ? ML::Query_arbitrator::decision_tree_classifier(thd)
+    : ML::Query_arbitrator::dynamic_feature_normalization(thd);
+```
 
-* Execution plan rewrite approval
+The classifier models are runtime-replaceable artifacts; replacing one requires
+matching the input feature schema and output layout, not a rebuild.
 
-2: Preparation Phase
+**3. `RapidOptimize`** (installed as the statement's secondary-engine optimizer) —
+builds a Rapid plan and installs it only if the plan converts to a complete iterator
+tree:
 
-* Vectorized execution plan generation
+```cpp
+static bool RapidOptimize(OptimizeContext *context, THD *thd, LEX *lex) {
+  if (thd->variables.use_secondary_engine == SECONDARY_ENGINE_OFF)
+    return reject("RapidOptimize, set use_secondary_engine to false");
 
-* Columnar memory allocation
+  const auto pop_threshold = static_cast<ulonglong>(
+      SHANNON_TO_MUCH_POP_THRESHOLD_RATIO * shannon_rpd_engine_cfg.pop_buff_sz_max);
+  auto too_much_lagging = Populate::pop_buff_table_count() > SHANNON_POP_BUFF_THRESHOLD_COUNT ||
+                          Populate::shannon_pop_data_sz > pop_threshold;
+  if (unlikely(too_much_lagging)) return reject("RapidOptimize, the change propagation lag is too much");
 
-* Iterator initialization
+  Query_expression *unit = lex->unit;
+  if (unit == nullptr) return false;
+  if (!unit->is_optimized() && unit->optimize(thd, nullptr, true, true)) return true;
 
-3: Execution Phase
+  JOIN *join = unit->first_query_block() != nullptr ? unit->first_query_block()->join : nullptr;
+  if (join == nullptr) return false;
 
-* Batch data reading
+  // Let the Rapid optimizer propose a plan; on any "cannot do it" outcome keep MySQL's.
+  Optimizer rpd_optimizer;
+  auto plan = rpd_optimizer.Optimize(context, thd, join);
+  if (!plan) return false;
 
-* Vectorized processing
+  AccessPath *candidate_root_path = plan->ToAccessPath(thd);
+  if (thd->is_error()) return true;
+  if (candidate_root_path == nullptr) return false;
+  if (candidate_root_path == unit->root_access_path()) return false;
 
-* Result assembly and return
+  auto candidate_root_iter = PathGenerator::CreateIteratorFromAccessPath(
+      thd, context, candidate_root_path, join, /*eligible_for_batch_mode=*/true);
+  if (!candidate_root_iter) {
+    if (thd->is_error()) return true;
+    return false;                       // keep the original plan
+  }
 
-# 7 Performance_schema
-In ShannonBase, performance_schema tables're added to store the informmation that Rapid created. Sucha as, the information of loaded tables and fields.
-`rpd_column_id`, `rpd_columns`, `rpd_preload_stats`, `rpd_table_id` and `rpd_tables` are added. 
+  auto old_root_iter = unit->release_root_iterator();
+  unit->root_access_path() = candidate_root_path;
+  unit->set_root_iterator(candidate_root_iter);
+  return false;
+}
+```
 
-Now taking `rpd_column_id` as an instance, In `storage/perfschema` directorr, a file named `table_rpd_column_id.cc` added, and the corresponding CMakefile modified also. After that, in `pfs_engine.table.cc`, adding a table share into `all_shares`.
+Everything is fail-closed: an unconvertible path, a declined plan or a failed
+iterator construction means MySQL's original plan stays in place.
+
+`CompareJoinCost()` / `RapidEstimateJoinCostHGO()` run the Rapid cost model
+(`CostModelServer::Instance(Type::RPD_ENG)`) during join enumeration; in hypergraph
+mode the cost already computed by `ModifyAccessPathCost` is reused.
+
+## 6.3 Rules and costing
+
+`Optimizer::AddDefaultRules()` registers rules in a deliberate order:
+
+```cpp
+m_optimize_rules.emplace_back(std::make_unique<PredicatePushDown>());   // predicates first
+m_optimize_rules.emplace_back(std::make_unique<StorageIndexPrune>());   // then IMCU pruning
+m_optimize_rules.emplace_back(std::make_unique<ProjectionPruning>());   // then the column set
+m_optimize_rules.emplace_back(std::make_unique<TopNPushDown>());        // LIMIT/OFFSET into scan
+m_optimize_rules.emplace_back(std::make_unique<AggregationPushDown>()); // LocalAgg below HashJoin
+m_optimize_rules.emplace_back(std::make_unique<CostRefinement>());      // re-estimate final plan
+```
+
+- `JoinReOrder` is **experimental and not registered**: its reconstruction does not
+  yet preserve wrapper operators, original `AccessPath` metadata, join types and
+  `STRAIGHT_JOIN` constraints.
+- Rules are applied in order and traced under `opt_trace` as
+  `rapid_optimizer_rules`; any rule that declines returns “keep the plan”.
+- `TopNPushDown` is conservative: sorts, joins and aggregates are barriers, and a
+  plain `LIMIT/OFFSET` is pushed only after predicates removed the filter.
+- `AggregationPushDown` relocates a `LocalAgg` below its `HashJoin` child only where
+  the join type and multiplicity prove it changes nothing.
+- `CostRefinement` re-estimates the final Rapid plan after the structural rewrites;
+  cardinality observations can be recorded post-optimization for tracing.
+
+The cost model (`cost/`) prices scans, two-phase reads, joins, sorts, spills and
+parallelism from IMCS statistics (row counts, NDV, histograms, zone maps), rather
+than from InnoDB's index statistics.
+
+## 6.4 Plan to iterators
+
+The optimizer produces a `Plan` of `PlanNode`s (`ScanTable`, `Filter`, `HashJoin`,
+`NestLoopJoin`, `LocalAgg`, `TopN`, `Sort`, `WindowFunc`, `Limit`, `Union`,
+`MaterializeCTE`, `MaterializeDerived`, `Stream`, `RefLookup`, `ZeroRows`,
+`MySQLNative`). `Plan::ToAccessPath()` converts that IR into MySQL `AccessPath`s
+(using `RapidAccessPath` for Rapid-specific ones), and
+`PathGenerator::CreateIteratorFromAccessPath()` builds the iterator tree:
+
+| AccessPath | Iterator |
+| --- | --- |
+| `TABLE_SCAN` (Rapid) | `VectorizedTableScanIterator` (+ `VectorizedFilterIterator` when a predicate is pushed) |
+| `INDEX_SCAN` | `VectorizedTableScanIterator` in ordered-index mode |
+| `INDEX_LOOKUP` | `VectorizedLookup` |
+| `HASH_JOIN` | `VectorizedHashJoinIterator` |
+| `NESTED_LOOP_JOIN` | `VectorizedNestedLoopIterator` / `BatchNestedLoop` |
+| `FILTER` | `VectorizedFilterIterator` |
+| `SORT` | `VectorizedSortIterator` |
+| `AGGREGATE` | `VectorizedAggregateIterator` |
+| `TEMPTABLE_AGGREGATE` | `VectorizedTemptableAggregateIterator` |
+| `WINDOW` | `VectorizedWindowIterator` |
+| `LIMIT_OFFSET` | `VectorizedLimitIterator` |
+| `STREAM` | `VectorizedStreamIterator` |
+| `MATERIALIZE_*` | `VectorizedMaterializeIterator` |
+| SQL row boundary | `VectorizedRecordIterator` |
+
+If a scan will not be vectorized, the candidate path is rejected as a whole: handing a
+predicate to the handler that the handler will not evaluate would silently return
+unfiltered rows.
+
+## 6.5 Batch contract
+
+`BatchReadable` is the producer interface. It deliberately distinguishes two
+deliveries:
+
+```cpp
+class BatchReadable {
+ public:
+  virtual bool SupportsBatchRead() const { return true; }
+  virtual bool SupportsPackedReduction() const { return false; }
+
+  // Dense batch: row i is at position i in every chunk.
+  virtual int ReadBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity,
+                        size_t &rows_read) = 0;
+
+  // Sparse selection: `selection` indexes physical rows in the caller-owned chunks.
+  // An empty selection means the first rows_read rows are dense.
+  virtual int ReadSelectedBatch(std::pmr::vector<ColumnChunk> &chunks, size_t capacity,
+                                size_t &rows_read, std::pmr::vector<uint32_t> &selection) {
+    selection.clear();
+    return ReadBatch(chunks, capacity, rows_read);
+  }
+
+  virtual bool PushbackBatchTail(const std::pmr::vector<ColumnChunk> &chunks,
+                                 size_t from_row, size_t total_rows) = 0;
+};
+```
+
+- **Selection is the default** for filters, hash-join build/probe, sort, stream,
+  materialize, nested loop and HASH aggregation without expression slots. It avoids
+  copying every column of rows a filter already rejected.
+- **Dense input** is required only where an operator works on contiguous batch
+  positions: `VectorizedLimitIterator` (prefix counting), `VectorizedRecordIterator`
+  (SQL row boundary), streaming/global aggregation and hash aggregation with synthetic
+  expression slots, and parallel inner-block ingestion.
+- Sparse chunks keep the full row extent; a rejected position holds a NULL
+  placeholder, so consumers must obey the selection and must not infer row counts from
+  chunk size.
+- `VectorizedFilterIterator::ReadBatch()` is the explicit gather boundary;
+  `ReadSelectedBatch()` does not compact chunks.
+- `PushbackBatchTail()` exists because a GROUP BY boundary can fall inside a batch;
+  rows after it must be re-delivered to the next group. Failure to buffer is an error,
+  never a silently truncated result.
+
+`ColumnChunk` is single-consumer by design (no per-value atomics on the append path).
+It carries the data buffer, a NULL bitmap, `set_reduce_mask()` for bit-packed
+reductions, and helpers such as `gather_in_place()`, `append_range_from()` and
+`count_non_null()`.
+
+## 6.6 Encoded predicates and deferred projection
+
+- **Dictionary masks.** `Simple_Predicate::dictionary_mask()` evaluates supported
+  string comparisons and LIKE once per dictionary entry and then filters on ids.
+  Admission keeps the optimizer's safety whitelist (string equality/inequality and
+  LIKE); string range pushdown stays disabled until PAD SPACE semantics are proven.
+  NULL rows are evaluated outside the mask, and an id outside the captured dictionary
+  falls back to scalar evaluation, so concurrent dictionary growth cannot drop rows.
+- **Order ranks.** MIN/MAX over dictionary-backed string columns reduces by immutable
+  collation ranks (`Dictionary::order_ranks()`), restoring one winner per batch. CHAR
+  padding is removed with the charset's `lengthsp`; publication and snapshot restore
+  invalidate cached ranks and masks.
+- **LIKE.** Compilation shares the optimizer's charset/escape eligibility checks;
+  LIKE takes precedence over other maskable AND terms in a filter. `OR` is never
+  split.
+- **Deferred projection.** A filter over a table scan requests only its condition
+  columns, retains physical row ids, and calls `complete_projection()` for the
+  remaining columns once the selection is final (§3.9). Every selected row must be
+  recovered; a missing or misaligned row aborts the query.
+- **Two-phase costing.** The optimizer prices the extra gather rather than assuming it
+  is free, and pruning (storage-index zone maps) now also applies across joins.
+
+These are instrumentation counters in `RapidMonitor::Metrics` (Debug builds log
+them per statement as `RAPID_STATS [tag] field=delta ...`; the telemetry service
+exports them as metrics). They are not entries in `SHOW GLOBAL STATUS`.
+
+| Counter | Meaning |
+| --- | --- |
+| `query_dictionary_predicate_rows_total` | non-NULL rows filtered by comparison mask |
+| `query_like_mask_rows_total` / `query_like_scalar_rows_total` | LIKE rows by mask/scalar (evaluation events, not distinct rows) |
+| `query_vectorized_like_rows_total` | rows presented to a compiled LIKE stage |
+| `query_vectorized_dictionary_minmax_rows_total` | values reduced/compared by rank |
+| `query_late_predicate_rows_total` | rows returned by the condition-column read |
+| `query_late_projection_cells_total` | selected row × deferred column cells gathered |
+
+## 6.7 Aggregation, sort, window and join
+
+- **Hash aggregation** spills per partition; `Item_sum_avg` hands its sum and count to
+  the aggregation so `AVG` hashes. Group keys that are dictionary ids compare by rank.
+- **Nested-loop and hash joins** stay on the batch path. The hash join supports
+  adaptive runtime Bloom filters (also pushed into batch scans), selective join before
+  aggregation, bounded growth with rehash when the estimate was too low, and spilling
+  through `ReadBatch`. Outer-join NULL complements are tracked explicitly
+  (`BatchNullRow()` / `PreservesBatchNullRows()`), because a table-level NULL row
+  cannot be inferred from nullable column values.
+- **Sort** consumes a selection, copies selected rows into its own representation and
+  spills under its grant; **window** consumes dense SQL rows through the record
+  adapter, because frames own a dense row representation.
+- **Limit/offset** is pushed into the scan when no barrier intervenes.
+
+## 6.8 Morsel-driven parallel execution
+
+```cpp
+class ParallelQueue {
+ public:
+  static constexpr size_t kClaimRows = 4096;
+  void Add(size_t partition, size_t rows);
+  bool Claim(Task *task);
+  size_t size() const;      // upper bound on claims
+};
+```
+
+- Rows are **not** pre-split. The queue holds one range per partition and hands out
+  fixed 4096-row slices from one atomic cursor, so an early worker takes the next
+  slice instead of waiting for the slowest pre-split chunk. A claim never straddles a
+  partition.
+- Admission is based on **real claim counts** (`tasks() * kClaimRows`), not on the
+  optimizer's row estimate, and the source is built before the expensive preparation
+  (vectorization analysis, group-key ranks, expression programs) so a rejected
+  pipeline does not pay for it.
+- Workers use `os_thread_create` + `IB_thread`, independent internal `THD`s and
+  private column/expression buffers. The thread instrument is
+  `thread/rapid/parallel_worker` with a Rapid-owned PSI key.
+- Workers only read the coordinator's cursor pins, predicates and ReadView. The
+  coordinator must join all workers and destroy the source before advancing the
+  cursor/transaction or releasing pins.
+- Hash joins build private worker batches, combine partition metadata and finalize
+  disjoint partitions in a second phase; only after both barriers succeed does the
+  foreground publish the read-only table and materialize SQL results.
+- Without a required output order, grouping uses the first serial input ordinal (in
+  memory and when merging spill runs), including build-row fanout at joins. An
+  explicit required order wins; SQL still needs `ORDER BY` for a guaranteed order.
+- `rapid_parallel_workers` is a **session** maximum per pipeline (default 1, range
+  1..1024, clamped to what the process's CPU affinity allows).
+  `rapid_parallel_max_workers` is a **global, startup-only** process limit
+  (`PLUGIN_VAR_READONLY`, 1..1024, default derived from the affinity mask); it is
+  handed to `WorkGovernor::configure_parallel_limit()` at plugin init.
+- `WorkGovernor` reserves all worker slots for one pipeline without waiting; if
+  unavailable, that pipeline runs serially. Slots are released only after all native
+  threads joined.
+- `STRICT_CPU` and `AUTO` isolation keep the serial pipeline: native `SYSTEM`
+  workers cannot join a `USER` AP resource group, and `AUTO` would register background
+  workers on TP CPUs.
+- Budget refusal of a worker workspace discards the attempt and retries serially;
+  actual pool exhaustion, thread-creation and I/O failures are statement errors.
+  Cancellation stops consumption and the coordinator reports `ER_QUERY_INTERRUPTED`
+  after joining.
+
+## 6.9 Memory governance and resource groups
+
+`RpdEngineConfig` (`include/rapid_config.h`) drives the pools:
+
+- `rapid_memory_size_max` (bytes, default 2G, max 64G) is the process pool; table
+  sub-pools are carved from it and sized from the InnoDB table's data volume.
+- Query/operator/checkpoint work memory is managed in `sys_pool`, with per-operator
+  grants and arbitration between operators. Spill admission is automatic and bounded
+  (`window_spill_size_total/max`, `sort_spill_size_max`,
+  `materialize_spill_size_max`).
+- `rapid_resource_isolation` (`OFF` / `OBSERVE` / `SOFT` / `STRICT_CPU` / `AUTO`),
+  `rapid_resource_ap_limit`, `rapid_resource_sync_limit`,
+  `rapid_resource_maint_limit` and the resource group names
+  (`rapid_resource_{ap,sync,maint,tp,maint_user}_group`) isolate analytical work from
+  propagation and maintenance.
+- GC/compaction knobs: `rapid_gc_interval_scn`, `rapid_gc_interval_seconds`,
+  `rapid_purge_batch_size`, `rapid_min_versions_for_purge`,
+  `rapid_purge_efficiency_threshold`, `rapid_max_purger_timeout` (seconds),
+  and compaction thresholds.
+
+## 6.10 SIMD and DPU offload
+
+- SIMD kernels (`utils/SIMD*.h`, `SIMD_Impl.h`) implement the hot predicates,
+  filters and reductions behind an ISA trait layer, so the same call site works on
+  x86 and ARM.
+- `dpu/` is a **hardware-offload dispatch skeleton**. `DeviceDispatcher` is the single
+  dispatch point: backends are tried in registration order and the first that
+  `Supports()` the request wins; the host backend is always registered and never
+  claims, so `UNCLAIMED` always means “run the existing host path”. The policy is off
+  by default (`enabled=false`, `min_rows=4096`) and a build without accelerators
+  behaves exactly as before.
+
+# 7 performance_schema
+
+Rapid exposes six read-only `performance_schema` tables. The table definitions live in
+`storage/perfschema/table_rpd_*.{h,cc}` and are registered in `pfs_engine_table.cc`'s
+`all_shares[]`; they are created at bootstrap.
 
 ```
-mysql> show tables like "%rpd%";
+mysql> SHOW TABLES IN performance_schema LIKE '%rpd%';
 +--------------------------------------+
 | Tables_in_performance_schema (%rpd%) |
 +--------------------------------------+
 | rpd_column_id                        |
 | rpd_columns                          |
+| rpd_mirror                           |
 | rpd_preload_stats                    |
 | rpd_table_id                         |
 | rpd_tables                           |
 +--------------------------------------+
-5 rows in set (0.04 sec)
-
-
-mysql> show create table rpd_column_id \G
-*************************** 1. row ***************************
-       Table: rpd_column_id
-Create Table: CREATE TABLE `rpd_column_id` (
-  `ID` bigint unsigned NOT NULL,
-  `TABLE_ID` bigint unsigned NOT NULL,
-  `COLUMN_NAME` char(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL
-) ENGINE=PERFORMANCE_SCHEMA DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
-1 row in set (0.02 sec)
-
 ```
 
+| Table | Contents |
+| --- | --- |
+| `rpd_tables` | one row per table targeted for load, in every load state: SCNs, pool type, data placement, rows, load status/progress, size, query count, timestamps, recovery source, load type, partition/zone-map metadata |
+| `rpd_table_id` | `(ID, TABLE_NAME)` mapping; populated only after a table is registered, so it is the recovery-complete gate |
+| `rpd_columns` | per column: `TABLE_ID`, `COLUMN_ID`, `NDV`, `ENCODING`, `DATA_PLACEMENT_INDEX`, `DICT_SIZE_BYTES` |
+| `rpd_column_id` | `(ID, TABLE_ID, COLUMN_NAME)` mapping |
+| `rpd_preload_stats` | preload counters/timestamps for self-load |
+| `rpd_mirror` | registry of InnoDB tables seen by the DB system, with MySQL/Rapid access counts, importance, last-query timestamps, recommend thread count and partition information |
+
+`rpd_tables` defines the load-state vocabulary the handler and autopilot use:
+
 ```
+LOAD_STATUS ENUM('NOLOAD_RPDGSTABSTATE','LOADING_RPDGSTABSTATE','AVAIL_RPDGSTABSTATE',
+                 'UNLOADING_RPDGSTABSTATE','INRECOVERY_RPDGSTABSTATE',
+                 'STALE_RPDGSTABSTATE','UNAVAIL_RPDGSTABSTATE',
+                 'RECOVERYFAILED_RPDGSTABSTATE')
+```
+
+Adding a table is three edits: `table_<name>.{h,cc}`, its CMake entry, and the share
+entry in `pfs_engine_table.cc`:
+
+```cpp
 static PFS_engine_table_share *all_shares[] = {
-    &table_cond_instances::m_share,
-    &table_error_log::m_share,
-    &table_events_waits_current::m_share,
-    &table_events_waits_history::m_share,
-    &table_events_waits_history_long::m_share,
     ...
-    &table_rpl_async_connection_failover_managed::m_share,
     &table_rpd_column_id::m_share,
     &table_rpd_columns::m_share,
+    &table_rpd_mirror::m_share,
     &table_rpd_table_id::m_share,
     &table_rpd_tables::m_share,
     &table_rpd_preload_stats::m_share,
-
-    &table_log_status::m_share,
-
-    &table_prepared_stmt_instances::m_share,
     ...
-```
-
-## 7.1 Table definition
-First of all, it's to define the table definitions. 
-```
-Plugin_table table_rpd_column_id::m_table_def(
-    /* Schema name */
-    "performance_schema",
-    /* Name */
-    "rpd_column_id",
-    /* Definition */
-    "  ID BIGINT unsigned not null,\n"
-    "  TABLE_ID BIGINT unsigned not null,\n"
-    "  COLUMN_NAME CHAR(128) collate utf8mb4_bin not null\n",
-    /* Options */
-    " ENGINE=PERFORMANCE_SCHEMA",
-    /* Tablespace */
-    nullptr);
-```
-and table share is defined as 
-```
-PFS_engine_table_share table_rpd_column_id::m_share = {
-    &pfs_readonly_acl,
-    &table_rpd_column_id::create,
-    nullptr, /* write_row */
-    nullptr, /* delete_all_rows */
-    table_rpd_column_id::get_row_count,
-    sizeof(pos_t), /* ref length */
-    &m_table_lock,
-    &m_table_def,
-    true, /* perpetual */
-    PFS_engine_table_proxy(),
-    {0},
-    false /* m_in_purgatory */
 };
 ```
-The defintions will be executed at bootstrap stage.
 
-## 7.2 Impl the adding and query data
+Implementation pattern (read-only table):
 
-```
-int table_rpd_column_id::make_row(uint index[[maybe_unused]]) {
-  DBUG_TRACE;
-  // Set default values.
-  if (index >= ShannonBase::meta_rpd_columns_infos.size()) {
-    return HA_ERR_END_OF_FILE;
-  } else {
-    m_row.column_id = ShannonBase::meta_rpd_columns_infos[index].column_id;
-    m_row.table_id = ShannonBase::meta_rpd_columns_infos[index].table_id;
-
-    strncpy(m_row.column_name, ShannonBase::meta_rpd_columns_infos[index].column_name,
-            sizeof(m_row.column_name));
-    m_row.column_name_length = strlen(ShannonBase::meta_rpd_columns_infos[index].column_name);
-  }
-  return 0;
-}
-
-int table_rpd_column_id::read_row_values(TABLE *table,
-                                         unsigned char *buf,
-                                         Field **fields,
-                                         bool read_all) {
+```cpp
+int table_rpd_columns::read_row_values(TABLE *table, unsigned char *buf,
+                                       Field **fields, bool read_all) {
   Field *f;
-
-  //assert(table->s->null_bytes == 0);
   buf[0] = 0;
 
   for (; (f = *fields); fields++) {
     if (read_all || bitmap_is_set(table->read_set, f->field_index())) {
       switch (f->field_index()) {
-        case 0: /** colum_id */
-          set_field_ulonglong(f, m_row.column_id);
-          break;
-        case 1: /** table_id */
+        case 0: /** TABLE_ID */
           set_field_ulonglong(f, m_row.table_id);
           break;
-        case 2: /** column name */
-          set_field_char_utf8mb4(f, m_row.column_name, m_row.column_name_length);
+        case 1: /** COLUMN_ID */
+          set_field_ulonglong(f, m_row.colum_id);
+          break;
+        case 2: /** NDV */
+          set_field_ulonglong(f, m_row.ndv);
+          break;
+        case 3: /** ENCODING */
+          set_field_char_utf8mb4(f, m_row.encoding, strlen(m_row.encoding));
+          break;
+        case 4: /** DATA_PLACEMENT_INDEX */
+          // Documented as NULL when the column is not a data placement key.
+          if (m_row.data_placement_index == 0)
+            f->set_null();
+          else
+            set_field_ulonglong(f, m_row.data_placement_index);
+          break;
+        case 5: /** DICT_SIZE_BYTES */
+          set_field_ulonglong(f, m_row.dict_size_bytes);
           break;
         default:
           assert(false);
@@ -2008,792 +1551,525 @@ int table_rpd_column_id::read_row_values(TABLE *table,
 }
 ```
 
-# 8 Javascript Stored Procedure
-## 8.1 Overview
-javaScript for Shannonbase MySQL is a new feature available. It allows users to write JavaScript stored functions in the server that are executed via JerryScript, which is a lightweight javascript engine. The JavaScript functions can manipulate existing MySQL data irrespective of the underlying storage engine (or rapid engine), i.e., InnoDB, all work transparently.
+NDV and the dictionary size are read live from the IMCS rather than from the
+load-time snapshot, because both keep moving as changes propagate.
 
-Users can now re-organize applications and move the data-intensive complex operations closer to their data, this reduces the cloud egress cost and the effort required to maintain data pipelines. In addition, it improves end-to-end application performance and security by eliminating the need for client-server data movement.
+# 8 JavaScript Stored Procedure
+
+## 8.1 Overview
+
+JavaScript for Shannonbase MySQL is a new feature available. It allows users to
+write JavaScript stored functions (and procedures) in the server that are executed
+via [JerryScript](https://github.com/jerryscript-project/jerryscript), a lightweight
+JavaScript engine. The functions can manipulate existing MySQL data irrespective of
+the underlying storage engine (InnoDB or Rapid).
+
+Users can now re-organize applications and move data-intensive complex operations
+closer to their data; this reduces cloud egress cost and the effort required to
+maintain data pipelines.
 
 ## 8.2 Challenges
-Even with rich transaction processing, analytics, and machine learning inside the database, complex and rapidly evolving data-intensive applications still force the user to move large amount of data into the client side of applications. This is done to access the rich procedural programming language eco-system not available inside the database. Enabling the same capability in the database has some practical challenges:
 
-- Limitation of SQL
-MySQL allows stored programs in SQL procedural-dialect “Compound Statements” . This allows users to deploy server-side programs but comes with limitations. SQL stored programs are interpreted and do not take advantage of compiler optimizations. Furthermore, the SQL dialects lack basic features compared to modern language runtime, such as user-defined types, containers (arrays, maps), and functional programming constructs. This makes it hard for the user to implement complex logic.
+Even with rich transaction processing, analytics, and machine learning inside the
+database, complex and rapidly evolving data-intensive applications still force the
+user to move large amounts of data to the client side. Enabling a full language
+runtime inside the database has practical challenges:
 
-- Ecosystem of Development
-Only allowing procedural language runtime inside the database is not sufficient, the challenge is to give developers the freedom to use the development ecosystem that comes with the language runtime. The development ecosystem may include tools such as 3rd party package managers, debuggers, editors, testing frameworks, etc.
+- **Limitation of SQL.** SQL stored programs are interpreted and do not take
+  advantage of compiler optimizations; the SQL dialect lacks user-defined types,
+  containers and functional constructs, which makes complex logic hard to express.
+- **Ecosystem of development.** Allowing a procedural runtime is not sufficient; the
+  challenge is to give developers the freedom to use the ecosystem that comes with
+  the language runtime (package managers, debuggers, editors, test frameworks).
+- **Data Access API.** Introducing a new data-access API creates a steep learning
+  curve; reusing existing client-server connectors and ORMs does not directly map to
+  server-centric data processing.
+- **Security.** Adding an execution engine expands the attack surface and must
+  prevent unnecessary access to compute and memory resources.
 
-- Data Access API
-Accessing and manipulating database data is central to procedural language integration. Introducing a new data access API to the developer community introduces a steep learning curve and hinders adoption. Reusing interfaces such as existing5 Business / Technical Brief / JavaScript for HeatWave MySQL
-Copyright © 2024, Oracle and/or its affiliates / Public database client-server connectors and ORMs does not directly map to the needs of server-centric data processing.
-
-- Security
-Adding a new execution engine in the database server means expanding the attack surface for the database against new vulnerabilities. It also means preventing unnecessary access to valuable compute and memory resources by the procedural code that would have been otherwise used by the database.
-
-[all above comes from Oracle, rights to it]
-
+> All of the above comes from Oracle, rights to it.
 
 ## 8.3 Usage
-The syntax of Javascript stored procedure is same as SQL's. You, also, can use `create function` to create a new javascript stored procedure, using `show create function` to show the content of this SP(stored procedure).  
-```
- CREATE FUNCTION js_pow(arg1 INT, arg2 INT) 
-    RETURNS INT LANGUAGE JAVASCRIPT 
-    AS 
-    $$
-     let x = Math.pow(arg1, arg2);
-     return x;
-    $$
-```
 
-To show the script of `js_pow`
-```
-mysql> show create function js_pow \G
-*************************** 1. row ***************************
-            Function: js_pow
-            sql_mode: ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
-     Create Function: CREATE DEFINER=`root`@`localhost` FUNCTION `js_pow`(arg1 INT, arg2 INT) RETURNS int
-    NO SQL
-    LANGUAGE JAVASCRIPT
+The syntax is the same as for SQL stored routines: use `CREATE FUNCTION` /
+`CREATE PROCEDURE` with `LANGUAGE JAVASCRIPT`.
+
+```sql
+CREATE FUNCTION js_pow(arg1 INT, arg2 INT)
+  RETURNS INT LANGUAGE JAVASCRIPT
 AS $$
-     let x = Math.pow(arg1, arg2);
-     return x;
-    $$
-character_set_client: utf8mb4
-collation_connection: utf8mb4_0900_ai_ci
-  Database Collation: utf8mb4_general_ci
-1 row in set (0.00 sec)
+  let x = Math.pow(arg1, arg2);
+  return x;
+$$;
 ```
 
-After that javascript stored procedure be created successfully. we, now, can to use this function by using `select js_pow`.
-```
-mysql> select js_pow(4,5);
+```sql
+mysql> SELECT js_pow(4,5);
 +-------------+
 | js_pow(4,5) |
 +-------------+
 |        1024 |
 +-------------+
-1 row in set (0.04 sec)
 ```
-## 8.4 Binlog
-Create function is one of DDL statement. If we turn on the binlog, the `create function` statement should be recorded in, and it will be replayed on replica. Now, let's checkout whether the binlog was wrotten down or not. 
 
-By running `show binlog events` command, the results were listed as following, and from the shown results, we drew the conclusion that `create function` statement generated the binlog.
-```
-mysql> show binlog events in 'binlog.000005' \G
-*************************** 1. row ***************************
-   Log_name: binlog.000005
-        Pos: 4
- Event_type: Format_desc
-  Server_id: 1
-End_log_pos: 126
-       Info: Server ver: 8.1.0-debug-asan, Binlog ver: 4
-*************************** 2. row ***************************
-   Log_name: binlog.000005
-        Pos: 126
- Event_type: Previous_gtids
-  Server_id: 1
-End_log_pos: 157
-       Info: 
-*************************** 3. row ***************************
-   Log_name: binlog.000005
-        Pos: 157
- Event_type: Anonymous_Gtid
-  Server_id: 1
-End_log_pos: 236
-       Info: SET @@SESSION.GTID_NEXT= 'ANONYMOUS'
-*************************** 4. row ***************************
-   Log_name: binlog.000005
-        Pos: 236
- Event_type: Query
-  Server_id: 1
-End_log_pos: 490
-       Info: use `test`; CREATE DEFINER=`root`@`localhost` FUNCTION `myfunc`(x INT) RETURNS int
-    NO SQL
-    LANGUAGE JAVASCRIPT
+`SHOW CREATE FUNCTION js_pow` echoes the body, the language and the routing
+characteristics, just like for a SQL routine.
+
+## 8.4 Executing SQL and sending result sets
+
+A JavaScript routine can run SQL inside the server. The engine injects three native
+functions into the JS global object when the routine starts
+(`sp_extra_compiler_java::register_native_functions()`):
+
+| JS function | Purpose |
+| --- | --- |
+| `exec_sql(sql)` | Execute one SQL statement; returns rows/values to JS |
+| `send_result_set(rows)` | Stream a result set to the client |
+| `result_set_close()` | Finish the current result-set cursor |
+
+```js
+CREATE PROCEDURE js_report(IN min_qty INT)
+LANGUAGE JAVASCRIPT
 AS $$
-       var x;
-       return 2*x;
-     $$ /* xid=5 */
-*************************** 5. row ***************************
-   Log_name: binlog.000005
-        Pos: 490
- Event_type: Anonymous_Gtid
-  Server_id: 1
-End_log_pos: 569
-       Info: SET @@SESSION.GTID_NEXT= 'ANONYMOUS'
-*************************** 6. row ***************************
-   Log_name: binlog.000005
-        Pos: 569
- Event_type: Query
-  Server_id: 1
-End_log_pos: 852
-       Info: use `test`; CREATE DEFINER=`root`@`localhost` FUNCTION `js_pow`(arg1 INT, arg2 INT) RETURNS int
-    NO SQL
-    LANGUAGE JAVASCRIPT
-AS $$
-     let x = Math.pow(arg1, arg2);
-     return x;
-    $$ /* xid=15 */
-6 rows in set (0.00 sec)
-
+  const rows = exec_sql(`SELECT id, qty FROM shop.orders WHERE qty >= ${min_qty}`);
+  send_result_set(rows);
+$$;
 ```
 
-## 8.5 Internal implementation
-In this part, we will give explanation that what works have been added to support this feature. The syntax, first of all, is supported.
-In `sql_yacc.yy` and `lex.h`, a new keyword, called `JAVASCRIPT_SYM `, was added.
-![image](https://github.com/user-attachments/assets/d892cef7-479b-4f0e-beab-6dd366a3b568)
-and
-![image](https://github.com/user-attachments/assets/dff68962-ca4a-4360-bbf3-13a6798932e1)
+Native helpers (`native_exec_sql`, `native_send_result_set`,
+`native_result_set_close`, `native_fetch_all`, `native_engine_heap_bytes`) are
+registered as JerryScript external functions and validated at the C++ boundary; a
+non-string argument fails the call instead of being coerced.
 
-If the syntax is supported, the processing logic can be added. In `db_load_routine` of `sp.xx, a `defstr` of stored procedure was built up, and it will be compiled by `sp_copmile`. One thing, we should to know that if we are dealing with no-sql stored procedure, we do not care about the body of stored procedure. That's becuase of the dody string of no-sql will be compiled by extra compiler. Therefore, we built up the `defstr` according to languge type.
-```
-  switch (is_language_of(sp_chistics->language.str)) {
-    case enum_sp_language::SQL: {
-      if (!create_string(thd, &defstr, type, nullptr, 0, ssp_name, ssp_name_len,
-                        params, strlen(params), returns, strlen(returns), body,
-                        strlen(body), sp_chistics, user, host, sql_mode, false)) {
-        ret = SP_INTERNAL_ERROR;
-        goto end;
-      }
-    } break;
-    case enum_sp_language::JAVASCRIPT: {
-      /**Here, we just only need a declaration of a sp, the body we dont care. Because
-       * we need the params and its values,the return value field,etc, therefore, we
-       * remove the sp body. If it's with sp body, it will failed in sp_compile().*/
-      if (!create_string(thd, &declare_str, type, nullptr, 0, ssp_name, ssp_name_len,
-                        params, strlen(params), returns, strlen(returns), body,
-                        strlen(body), sp_chistics, user, host, sql_mode, false,
-                        false)) {
-        ret = SP_INTERNAL_ERROR;
-        goto end;
-      }
-    } break;
-    default: 
-      assert(false);
-    break;
-  }
-``` 
+## 8.5 Binlog
 
-To compile the stored procedure. 
+`CREATE FUNCTION` is DDL. With the binlog enabled the statement is recorded and
+replayed on a replica — including the whole JavaScript body:
+
 ```
-    switch (is_language_of(sp_chistics->language.str)) {
-      case enum_sp_language::SQL:
-        *sphp = sp_compile(thd, &defstr, sql_mode, creation_ctx);
-        break;
-      case enum_sp_language::JAVASCRIPT: {
-        *sphp = sp_compile(thd, &declare_str, sql_mode, creation_ctx);
-        //reset the code body.
-        (*sphp)->code = {body, strlen(body)};
-        (*sphp)->m_body_utf8 = {body, strlen(body)};
-        (*sphp)->m_body = {body, strlen(body)};
-      }break;
-      default: assert(false);
-    }
+Event_type: Query
+     Info: use `test`; CREATE DEFINER=`root`@`localhost` FUNCTION `js_pow`(arg1 INT, arg2 INT) RETURNS int
+           NO SQL
+           LANGUAGE JAVASCRIPT
+           AS $$
+            let x = Math.pow(arg1, arg2);
+            return x;
+           $$ /* xid=15 */
 ```
 
-After the stored procedure compiled correctly, the logic flow comes to process stage. In `sp_head::execute_function`, shannonbase start to do real works.
+## 8.6 Internal implementation
 
-![image](https://github.com/user-attachments/assets/91616094-48c1-4f52-a24f-27266f63775d)
+- `sql/lex.h` and `sql/sql_yacc.yy` add the `JAVASCRIPT_SYM` keyword and accept
+  `LANGUAGE_SYM JAVASCRIPT_SYM` in the routine characteristics.
+- In `db_load_routine()` (`sql/sp.cc`) the routine definition is built according to
+  the language. For a non-SQL routine the body is deliberately excluded from the
+  compiled definition, because it is compiled by the extra compiler, not by the SQL
+  parser:
 
-SQL stored procedure uses `excute`, and no-sql uses `execute_compiled_sp`, and the external uses `execute_external_routine` to run. In `execute_compiled_sp`, it compiles the stored procedure and executes it.
-```
-bool sp_head::execute_compiled_sp(THD* thd, Item **argp, uint argcount,
-                                  Field *return_value_fld) {
-  sp_extra_compiler* ext_compiler =
-    sp_head::get_instance(thd, sp_compiler_type::LANG_JAVASCRIPT,
-                          return_value_fld);
-  if (!ext_compiler) return true;
-
-  String code_str("", m_creation_ctx->get_client_cs());
-  for (auto index = 0u; index < argcount; index++) {
-    auto var = m_root_parsing_ctx->find_variable(index);
-    create_string(code_str, var, *(argp + index));
-  }
-  code_str.append(m_body_utf8.str, strlen(m_body_utf8.str));
-  String strstr = sp_extra_compiler::to_javascript(code_str);
-  strstr.ltrim();
-  strstr.rtrim();
-  if (ext_compiler->compile(strstr.c_ptr(), strstr.length())) {
-    my_error(ER_DEFINITION_CONTAINS_INVALID_STRING, MYF(0), "stored routine",
-             m_db.str, m_name.str, system_charset_info->csname, "parsed failed");
-    return true;
-  }
-
-  if (ext_compiler->execute()) {
-    my_error(ER_DEFINITION_CONTAINS_INVALID_STRING, MYF(0), "stored routine",
-             m_db.str, m_name.str, system_charset_info->csname, "execute failed");
-    return true;    
-  }
-  return false;
+```cpp
+switch (is_language_of(sp_chistics->language.str)) {
+  case enum_sp_language::SQL: {
+    if (!create_string(thd, &defstr, ...body, sp_chistics, ...)) { ... }
+  } break;
+  case enum_sp_language::JAVASCRIPT: {
+    /** Only a declaration is needed; the body is compiled separately. */
+    if (!create_string(thd, &declare_str, ... /* with_body= */ false)) { ... }
+  } break;
 }
 ```
 
-Here, some new classes introduced in, they're used to deal with specific language. For example, javascript, R, ruby, etc.
-```
-enum class sp_compiler_type {
-  LANG_NONE,
-  LANG_JAVASCRIPT,
-  LANG_PYTHON,
-  LANG_R,
-  LANG_RUBY
-};
+- Compilation stores the JavaScript body back on the routine:
 
+```cpp
+case enum_sp_language::JAVASCRIPT: {
+  *sphp = sp_compile(thd, &declare_str, sql_mode, creation_ctx);
+  (*sphp)->code     = {body, strlen(body)};
+  (*sphp)->m_body_utf8 = {body, strlen(body)};
+  (*sphp)->m_body   = {body, strlen(body)};
+} break;
+```
+
+- At execution time, SQL routines use `execute()`; non-SQL routines use
+  `sp_head::execute_compiled_sp()`. It binds the routine parameters as properties
+  of the current JerryScript realm, then evaluates the body as an IIFE, so the body
+  reads its parameters like ordinary globals:
+
+```cpp
+for (uint i = 0; i < argcount; ++i) {
+  sp_variable *var = m_root_parsing_ctx->find_variable(i);
+  if (!var) continue;
+  jerry_value_t jval = item_to_jerry_value(argp[i]);
+  jerry_value_t prop_name = jerry_string_sz(var->name.str);
+  jerry_value_t set_res = jerry_object_set(global, prop_name, jval);
+  ...
+}
+
+String wrapped("", m_creation_ctx->get_client_cs());
+wrapped.append(STRING_WITH_LEN("(function() { "));
+wrapped.append(body, body_len);
+wrapped.append(STRING_WITH_LEN(" })()"));
+result_v = jerry_eval(reinterpret_cast<const jerry_char_t *>(wrapped.ptr()),
+                      wrapped.length(), JERRY_PARSE_NO_OPTS);
+```
+
+```cpp
 class sp_extra_compiler {
-  public:
-    sp_extra_compiler(sp_compiler_type type, Field* fld) : m_type(type),
-      m_return_fld(fld) {}
-    virtual ~sp_extra_compiler() = default;
-    //compile the code.
-    virtual bool compile(const char* code, size_t code_len) = 0;
-    //execute the compiled code.
-    virtual bool execute() = 0;
-    //gets the result of execution.
-    virtual void result() = 0;
-    static String to_javascript(String& source);
-    sp_compiler_type m_type;
-    Field* m_return_fld;
+ public:
+  virtual bool compile(const char *code, size_t code_len) = 0;
+  virtual bool execute() = 0;
+  virtual void result() = 0;
+  sp_compiler_type m_type;      // LANG_NONE/JAVASCRIPT/PYTHON/R/RUBY
+  Field *m_return_fld;
 };
 
 class sp_extra_compiler_java : public sp_extra_compiler {
-  public:
-    sp_extra_compiler_java(Field* fld) :
-       sp_extra_compiler(sp_compiler_type::LANG_JAVASCRIPT, fld),
-       m_parsed_code{0}, m_ret_val{0}{}
-    virtual ~sp_extra_compiler_java();
-    bool compile(const char* code, size_t code_len) override;
-    bool execute() override;
-    void result() override;
-  private:
-    jerry_value_t m_parsed_code, m_ret_val;
+ public:
+  bool compile(const char *code, size_t code_len) override;
+  bool execute() override;
+  void result() override;
+  void set_thd(THD *thd);
+  void register_native_functions();
+ private:
+  static jerry_value_t native_exec_sql(...);
+  static jerry_value_t native_send_result_set(...);
+  static jerry_value_t native_result_set_close(...);
+  static jerry_value_t execute_sql_internal(THD *thd, const std::string &sql);
+  jerry_value_t m_parsed_code, m_ret_val;
+  THD *m_thd;
 };
 ```
 
+- JerryScript is built with `JERRY_EXTERNAL_CONTEXT`; the engine provides the
+  per-thread arena through `jerry_port_context_alloc()` and reserves
+  `SHANNONBASE_JERRY_HEAP_KB` up front (the same number the build passes to
+  jerry-core as `JERRY_GLOBAL_HEAP_SIZE`). The arena is kept across
+  `jerry_init()`/`jerry_cleanup()`, which run once per routine invocation.
+- A typical call stack:
 
+```
+sp_rcontext::set_return_value
+sp_instr_freturn::exec_core
+sp_lex_instr::execute_expression
+sp_head::execute
+sp_head::execute_function
+Item_func_sp::execute_impl
+Item_func_sp::val_int
+Query_expression::ExecuteIteratorQuery
+mysql_execute_command
+dispatch_sql_command
+```
 
-A typical call stack of calling a stored procedure.
-```
-#0  sp_rcontext::set_return_value (this=0x614000180070, thd=0x628000320100, return_value_item=0x613000ca1a70)
-    at /home/workshop/ShannonBase/sql/sp_rcontext.cc:148
-#1  0x0000560eafe9cad5 in sp_instr_freturn::exec_core (this=<optimized out>, thd=<optimized out>, nextp=<optimized out>)
-    at /home/workshop/ShannonBase/sql/sp_instr.cc:1330
-#2  0x0000560eafea1a14 in sp_lex_instr::execute_expression (this=this@entry=0x613000ca1970, thd=thd@entry=0x628000320100, 
-    nextp=nextp@entry=0x7fdd6a844000) at /home/workshop/ShannonBase/sql/sp_instr.cc:375
-#3  0x0000560eafea20cc in sp_lex_instr::reset_lex_and_exec_core (this=this@entry=0x613000ca1970, thd=thd@entry=0x628000320100, 
-    nextp=nextp@entry=0x7fdd6a844000, open_tables=open_tables@entry=true) at /home/workshop/ShannonBase/sql/sp_instr.cc:457
-#4  0x0000560eafea2637 in sp_lex_instr::validate_lex_and_execute_core (this=this@entry=0x613000ca1970, 
-    thd=thd@entry=0x628000320100, nextp=nextp@entry=0x7fdd6a844000, open_tables=open_tables@entry=true)
-    at /home/workshop/ShannonBase/sql/sp_instr.cc:746
-#5  0x0000560eafeaa756 in sp_lex_instr::execute (this=0x613000ca1970, thd=0x628000320100, nextp=0x7fdd6a844000)
-    at /home/workshop/ShannonBase/sql/sp_instr.h:333
-#6  0x0000560eafe84706 in sp_head::execute (this=this@entry=0x61d0005a8cb0, thd=thd@entry=0x628000320100, 
-    merge_da_on_success=merge_da_on_success@entry=true) at /home/workshop/ShannonBase/sql/sp_head.cc:2233
-#7  0x0000560eafe8678b in sp_head::execute_function (this=<optimized out>, thd=thd@entry=0x628000320100, argp=<optimized out>, 
-    argcount=<optimized out>, return_value_fld=<optimized out>) at /home/workshop/ShannonBase/sql/sp_head.cc:2748
-#8  0x0000560eb097f612 in Item_func_sp::execute_impl (this=this@entry=0x613000ca2cb0, thd=thd@entry=0x628000320100)
-    at /home/workshop/ShannonBase/sql/item_func.cc:8356
-#9  0x0000560eb097f8af in Item_func_sp::execute (this=this@entry=0x613000ca2cb0)
-    at /home/workshop/ShannonBase/sql/item_func.cc:8297
-#10 0x0000560eb097fb75 in Item_func_sp::val_int (this=0x613000ca2cb0) at /home/workshop/ShannonBase/sql/item_func.cc:8211
-#11 0x0000560eb0842b50 in Item::send (this=0x613000ca2cb0, protocol=0x60d0012e6810, buffer=<optimized out>)
-    at /home/workshop/ShannonBase/sql/item.cc:7490
-#12 0x0000560eaff0cb8a in THD::send_result_set_row (this=this@entry=0x628000320100, row_items=...)
-    at /home/workshop/ShannonBase/sql/sql_class.cc:2883
-#13 0x0000560eb0cf872d in Query_result_send::send_data (this=<optimized out>, thd=<optimized out>, items=...)
-    at /home/workshop/ShannonBase/sql/query_result.cc:106
-#14 0x0000560eb03078b5 in Query_expression::ExecuteIteratorQuery (this=this@entry=0x6120003109f0, thd=thd@entry=0x628000320100)
-    at /home/workshop/ShannonBase/sql/sql_union.cc:1785
-#15 0x0000560eb0307c7d in Query_expression::execute (this=this@entry=0x6120003109f0, thd=thd@entry=0x628000320100)
-    at /home/workshop/ShannonBase/sql/sql_union.cc:1823
-#16 0x0000560eb01a816f in Sql_cmd_dml::execute_inner (this=0x60b000182d50, thd=0x628000320100)
-    at /home/workshop/ShannonBase/sql/sql_select.cc:1023
-#17 0x0000560eb01c48a3 in Sql_cmd_dml::execute (this=0x60b000182d50, thd=0x628000320100)
-    at /home/workshop/ShannonBase/sql/sql_select.cc:794
-#18 0x0000560eb00b5495 in mysql_execute_command (thd=thd@entry=0x628000320100, first_level=first_level@entry=true)
-    at /home/workshop/ShannonBase/sql/sql_parse.cc:4797
-#19 0x0000560eb00b8b01 in dispatch_sql_command (thd=0x628000320100, parser_state=parser_state@entry=0x7fdd6a8497a0)
-    at /home/workshop/ShannonBase/sql/sql_parse.cc:5447
-#20 0x0000560eb00bb69b in dispatch_command (thd=thd@entry=0x628000320100, com_data=com_data@entry=0x7fdd6a84ada0, 
-    command=COM_QUERY) at /home/workshop/ShannonBase/sql/sql_parse.cc:2112
-#21 0x0000560eb00bee25 in do_command (thd=thd@entry=0x628000320100) at /home/workshop/ShannonBase/sql/sql_parse.cc:1459
-#22 0x0000560eb04a018b in handle_connection (arg=arg@entry=0x603000131b00)
-    at /home/workshop/ShannonBase/sql/conn_handler/connection_handler_per_thread.cc:303
-#23 0x0000560eb3eba990 in pfs_spawn_thread (arg=0x614000145060)
-    at /home/workshop/ShannonBase/storage/perfschema/pfs.cc:3043
-#24 0x00007fdda7c94ac3 in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:442
-#25 0x00007fdda7d26850 in clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:81
-```
 # 9 GenAI
+
 ## 9.1 Embedding
-### 9.1.1 Embedding a Row
-The ML_EMBED_ROW routine uses the specified embedding model to encode the specified text or query into a vector embedding. The routine returns a Vector that contains a numerical representation of the specified text.
 
-- syntax
+### 9.1.1 Embedding a row
+
+`sys.ML_EMBED_ROW` encodes text into a `VECTOR`:
+
+```sql
+SELECT sys.ML_EMBED_ROW('What is artificial intelligence?',
+                        JSON_OBJECT('model_id', 'all_minilm_l12_v2'))
+  INTO @text_embedding;
 ```
-mysql> SELECT sys.ML_EMBED_ROW('Text'[, options]);
 
-options: JSON_OBJECT(keyvalue[, keyvalue] ...)
-keyvalue: 
-{
-  'model_id', {'ModelID'}
-  |'truncate', {true|false}
-}
-```
-Following are ML_EMBED_ROW parameters:
+Options: `model_id`, `truncate`. Supported models include `all-MiniLM-L12-v2`
+(`all_minilm_l12_v2`) and `multilingual-e5-small`.
 
-Text: specifies the text to encode.
+Implementation: the `sys` function is a thin SQL function over the native
+`ML_MODEL_EMBED_ROW`:
 
-options: specifies optional parameters as key-value pairs in JSON format. It can include the following parameters: all-MiniLM-L12-v2(now available)
-
-```
-mysql> SELECT sys.ML_EMBED_ROW("What is artificial intelligence?", JSON_OBJECT("model_id", "all_minilm_l12_v2")) into @text_embedding;
-```
-- implementation
-We create a new `FUNCTION` named `ML_EMBED_ROW`, which definition listed as below:
-```
-DROP FUNCTION IF EXISTS ml_embed_row;
-
-DELIMITER $$
-
+```sql
 CREATE DEFINER='mysql.sys'@'localhost' FUNCTION ml_embed_row (
-        in_text TEXT,
-        in_model_option JSON
-    )
-    RETURNS BLOB
-    COMMENT '
-Description
------------
-
-The ML_EMBED_ROW routine uses the specified embedding model to encode the specified text or query into a vector embedding. 
-
-Parameters
------------
-
-in_text (TEXT):
-  user-defined session variable storing the ML model handle for the duration of the connection.
-in_model_option JSON:
-  specifies optional parameters as key-value pairs in JSON format
-Example
------------
-mysql> SELECT sys.ML_EMBED_ROW("What is artificial intelligence?", JSON_OBJECT("model_id", "all_minilm_l12_v2")) into @text_embedding;
-'
-    SQL SECURITY INVOKER
-    DETERMINISTIC
-    CONTAINS SQL
+    in_text TEXT, in_model_option JSON)
+  RETURNS BLOB
+  SQL SECURITY INVOKER
+  DETERMINISTIC
+  CONTAINS SQL
 BEGIN
-
   DECLARE v_embed_row_res BLOB;
-
   SELECT ML_MODEL_EMBED_ROW(in_text, in_model_option) INTO v_embed_row_res;
   RETURN v_embed_row_res;
 END$$
-
-DELIMITER ;
 ```
-and A new native function `ML_MODEL_EMBED_ROW` is also created.
+
+`Item_func_ml_embed_row::val_str()` calls
+`ML::ML_embedding_row::GenerateEmbedding()` and serializes the float vector with
+`Field_vector::precision`; an empty result raises `ER_ML_FAIL`, and an out-of-range
+dimension raises `ER_TO_VECTOR_CONVERSION`.
+
+### 9.1.2 Embedding a table
+
+```sql
+CALL sys.ML_EMBED_TABLE('demo_db.input.`Input`',
+                        'demo_db.output.`Output`',
+                        JSON_OBJECT('model_id', 'all_minilm_l12_v2',
+                                    'batch_size', 500,
+                                    'truncate', true));
 ```
-class Item_func_ml_embed_row : public Item_str_func {
- public:
-  Item_func_ml_embed_row(const POS &pos, PT_item_list *list)
-      : Item_str_func(pos, list) {}
-  const char *func_name() const override { return "ML_EMBED_ROW"; }
-  bool resolve_type(THD *) override;
-  String *val_str(String *str) override;
-  enum Item_result result_type() const override { return STRING_RESULT; }
- private:
-  String buffer;
-};
+
+Options: `model_id` (required), `truncate` (default true), `batch_size` (1..1000,
+internal tables only), `details_column` (default `details`).
+
+Validation performed by the procedure: exactly `DB.Table.Column` names, no backticks
+or extra periods, input table must exist and have a primary key, input column must be
+text/varchar/char, must not be part of the primary key and must not be NULL/empty; an
+existing output table must be the input table, and the output column must not exist
+yet. Output is produced by `sys.ML_EMBED_ROW` in batches, with an error-details column
+for skipped rows.
+
+## 9.2 Generation
+
+`sys.ML_GENERATE` / `ML_MODEL_GENERATE` and `sys.ML_GENERATE_TABLE` /
+`ML_MODEL_GENERATE_TABLE` run LLM inference. `ml/infra_component/` provides:
+
+- `TextGenerator` (`llm_generate_onnx.*`) — local ONNX Runtime inference, with a KV
+  cache manager, input-mode and layout detection, and CPU/GPU selection at load time;
+- `OllamaGenerator` (`llm_generate_ollama.*`) — access to an Ollama service;
+- `Tokenizer` (HuggingFace-compatible encodings), `llm_model_detector`
+  (precision/device probes) and `PIIDetector` (entity types + masking policies, used
+  to mask prompts/responses).
+
+The llama.cpp backend is under evaluation (issue #714) and is not part of this
+release; ONNX Runtime is required.
+
+## 9.3 RAG
+
+`sys.ML_RAG(query, out_output, options)` performs retrieval-augmented generation:
+
+```sql
+CALL sys.ML_RAG('How do I reset my password?', @answer,
+  JSON_OBJECT('vector_store', JSON_ARRAY('demo_db.docs_vec'),
+              'n_citations', 3,
+              'distance_metric', 'COSINE',
+              'embed_model_id', 'multilingual-e5-small'));
 ```
-```
-String *Item_func_ml_embed_row::val_str(String *str) {
-  assert(fixed);
 
-  String* res;
-  if (!(res = args[0]->val_str(str))) {
-    return error_str();
-  }
-  if (res->is_empty()) return error_str();
-  std::string input_text(res->ptr(), res->length());
-
-  std::string model_name;
-  Json_wrapper options;
-  if (arg_count == 2) {
-    if (args[1]->val_json(&options)) return error_str();
-  }
-
-  auto embed_row_ptr = std::make_unique<ShannonBase::ML::ML_embedding_row>();
-  auto embeded_res = embed_row_ptr->GenerateEmbedding(input_text, options);
-  if (!embeded_res.size()) {
-    std::string err("embedding text unsuccessfull, pleas check your model");
-    my_error(ER_ML_FAIL, MYF(0), err.c_str());
-    return error_str();
-  }
-
-  uint32 input_dims = embeded_res.size();
-  if (input_dims == UINT32_MAX) {
-    my_error(ER_TO_VECTOR_CONVERSION, MYF(0), embeded_res.size(), embeded_res.data());
-    return error_str();
-  }
-
-  uint32 out_length = input_dims * Field_vector::precision;
-  if (buffer.mem_realloc(out_length)) return error_str();
-
-  memcpy(buffer.ptr(), embeded_res.data(), out_length);
-  buffer.length(out_length);
-  return &buffer;
-}
-```
-### 9.1.2 Embedding a Table
-- Syntax
-The ML_EMBED_TABLE routine runs multiple embedding generations in a batch, in parallel.
-```
-mysql> CALL sys.ML_EMBED_TABLE('InputTableColumn', 'OutputTableColumn'[, options]);
-    
-options: JSON_OBJECT(keyvalue[, keyvalue] ...)
-keyvalue: 
-{
-  'model_id', {'ModelID'}
-  |'truncate', {true|false}
-  |'batch_size', BatchSize
-  |'details_column', 'ErrorDetailsColumnName'
-}
-```
-Following are ML_EMBED_TABLE parameters:
-
-InputTableColumn: specifies the names of the input database, table, and column that contains the text to encode. The InputTableColumn is specified in the following format: DBName.TableName.ColumnName.
-
-The specified input table can be an internal or external table.
-
-The specified input table must already exist, must not be empty, and must have a primary key.
-
-The input column must already exist and must contain text or varchar values.
-
-The input column must not be a part of the primary key and must not have NULL values or empty strings.
-
-There must be no backticks used in the DBName, TableName, or ColumnName and there must be no period used in the DBName or TableName.
-
-OutputTableColumn: specifies the names of the database, table, and column where the generated embeddings are stored. The OutputTableColumn is specified in the following format: DBName.TableName.ColumnName.
-
-The specified output table must be an internal table.
-
-If the specified output table already exists, then it must be the same as the input table. And, the specified output column must not already exist in the input table. A new Vector column is added to the table. External tables are read only. So if input table is an external table, then it cannot be used to store the output.
-
-If the specified output table doesn't exist, then a new table is created. The new output table has key columns which contains the same primary key values as the input table and a VECTOR column that stores the generated embeddings.
-
-There must be no backticks used in the DBName, TableName, or ColumnName and there must be no period used in the DBName or TableName.
-
-options: specifies optional parameters as key-value pairs in JSON format. It can include the following parameters:
-
-model_id: specifies the embedding model to use for encoding the text. Possible values are: all-MiniLM-L12-v2(now available)
-
-truncate: specifies whether to truncate inputs longer than the maximum token size. Default value is true.
-
-batch_size: specifies the batch size for the routine. This parameter is supported for internal tables only. Default value is 1000. Possible values are integer values between 1 and 1000.
-
-details_column: specifies a name for the output table column that is created for adding details of errors encountered for rows that aren't processed successfully by the routine. Ensure that a column by the specified name does not already exist in the table. Default value is details.
-
-- Implementation
-A new procedure created, named `ML_EMBED_TABLE`.
-```
-DROP PROCEDURE IF EXISTS ml_embed_table;
-
-DELIMITER $$
-
-CREATE DEFINER='mysql.sys'@'localhost' PROCEDURE ml_embed_table (
-    IN in_input_table_column VARCHAR(255),
-    IN in_output_table_column VARCHAR(255),
-    IN in_options JSON
-)
-COMMENT '
-Description
------------
-The ML_EMBED_TABLE routine uses the specified embedding model to encode text data 
-from an input table column into vector embeddings and stores them in an output table column.
-
-Parameters
------------
-in_input_table_column (VARCHAR(255)):
-  Specifies the input database, table, and column in format: DBName.TableName.ColumnName
-  
-in_output_table_column (VARCHAR(255)):
-  Specifies the output database, table, and column in format: DBName.TableName.ColumnName
-
-in_options (JSON):
-  Specifies optional parameters as key-value pairs in JSON format:
-  - model_id: The embedding model to use (required)
-  - truncate: Whether to truncate inputs longer than maximum token size (true|false, default: true)
-  - batch_size: Number of rows to process in each batch (1-1000, default: 1000)
-  - details_column: Name of column to store error details (default: "details")
-
-Example
------------
-mysql> CALL sys.ML_EMBED_TABLE(
-    "demo_db.input_table.Input", 
-    "demo_db.output_table.Output",
-    JSON_OBJECT(
-        "model_id", "all_minilm_l12_v2",
-        "batch_size", 500,
-        "truncate", true
-    )
-);
-'
-SQL SECURITY INVOKER
-MODIFIES SQL DATA
-BEGIN
-    DECLARE v_input_db VARCHAR(64);
-    DECLARE v_input_table VARCHAR(64);
-    DECLARE v_input_column VARCHAR(64);
-    DECLARE v_output_db VARCHAR(64);
-    DECLARE v_output_table VARCHAR(64);
-    DECLARE v_output_column VARCHAR(64);
-    DECLARE v_model_id VARCHAR(255);
-    DECLARE v_truncate BOOLEAN DEFAULT TRUE;
-    DECLARE v_batch_size INT DEFAULT 1000;
-    DECLARE v_details_column VARCHAR(64) DEFAULT 'details';
-    DECLARE v_input_same_as_output BOOLEAN DEFAULT FALSE;
-    DECLARE v_table_exists INT DEFAULT 0;
-    DECLARE v_column_exists INT DEFAULT 0;
-    DECLARE v_has_primary_key INT DEFAULT 0;
-    DECLARE v_is_external_table INT DEFAULT 0;
-    DECLARE v_sql TEXT;
-    DECLARE v_error_msg TEXT DEFAULT '';
-    DECLARE v_total_rows INT DEFAULT 0;
-    DECLARE v_processed_rows INT DEFAULT 0;
-    DECLARE v_batch_start INT DEFAULT 0;
-
-    DECLARE EXIT HANDLER FOR SQLEXCEPTION
-    BEGIN
-        GET DIAGNOSTICS CONDITION 1
-            v_error_msg = MESSAGE_TEXT;
-        RESIGNAL SET MESSAGE_TEXT = v_error_msg;
-    END;
-
-    -- Parse input table column (DBName.TableName.ColumnName)
-    IF CHAR_LENGTH(in_input_table_column) - CHAR_LENGTH(REPLACE(in_input_table_column, '.', '')) != 2 THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invalid input table column format. Use DBName.TableName.ColumnName';
-    END IF;
-
-    SET v_input_db = SUBSTRING_INDEX(in_input_table_column, '.', 1);
-    SET v_input_table = SUBSTRING_INDEX(SUBSTRING_INDEX(in_input_table_column, '.', 2), '.', -1);
-    SET v_input_column = SUBSTRING_INDEX(in_input_table_column, '.', -1);
-
-    -- Parse output table column (DBName.TableName.ColumnName)
-    IF CHAR_LENGTH(in_output_table_column) - CHAR_LENGTH(REPLACE(in_output_table_column, '.', '')) != 2 THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invalid output table column format. Use DBName.TableName.ColumnName';
-    END IF;
-
-    SET v_output_db = SUBSTRING_INDEX(in_output_table_column, '.', 1);
-    SET v_output_table = SUBSTRING_INDEX(SUBSTRING_INDEX(in_output_table_column, '.', 2), '.', -1);
-    SET v_output_column = SUBSTRING_INDEX(in_output_table_column, '.', -1);
-
-    -- Validate no backticks or periods in names
-    IF v_input_db REGEXP '`|\\..*\\.' OR v_input_table REGEXP '`|\\..*\\.' OR 
-       v_output_db REGEXP '`|\\..*\\.' OR v_output_table REGEXP '`|\\..*\\.' THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Database and table names cannot contain backticks or periods';
-    END IF;
-
-    -- Extract options from JSON
-    IF in_options IS NOT NULL AND JSON_VALID(in_options) THEN
-        SET v_model_id = JSON_UNQUOTE(JSON_EXTRACT(in_options, '$.model_id'));
-        SET v_truncate = COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(in_options, '$.truncate')) AS UNSIGNED), TRUE);
-        SET v_batch_size = COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(in_options, '$.batch_size')) AS UNSIGNED), 1000);
-        SET v_details_column = COALESCE(JSON_UNQUOTE(JSON_EXTRACT(in_options, '$.details_column')), 'details');
-    END IF;
-
-    -- Validate required parameters
-    IF v_model_id IS NULL OR v_model_id = '' THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'model_id is required in options';
-    END IF;
-
-    -- Validate batch_size range
-    IF v_batch_size < 1 OR v_batch_size > 1000 THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'batch_size must be between 1 and 1000';
-    END IF;
-
-    -- Check if input table exists
-    SELECT COUNT(*) INTO v_table_exists
-    FROM information_schema.tables 
-    WHERE table_schema = v_input_db AND table_name = v_input_table;
-
-    IF v_table_exists = 0 THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Input table does not exist';
-    END IF;
-
-    -- Check if input table has primary key
-    SELECT COUNT(*) INTO v_has_primary_key
-    FROM information_schema.table_constraints 
-    WHERE table_schema = v_input_db 
-    AND table_name = v_input_table 
-    AND constraint_type = 'PRIMARY KEY';
-
-    IF v_has_primary_key = 0 THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Input table must have a primary key';
-    END IF;
-
-    -- Check if input column exists and is valid
-    SELECT COUNT(*) INTO v_column_exists
-    FROM information_schema.columns 
-    WHERE table_schema = v_input_db 
-    AND table_name = v_input_table 
-    AND column_name = v_input_column
-    AND data_type IN ('text', 'varchar', 'char');
-
-    IF v_column_exists = 0 THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Input column does not exist or is not a text/varchar type';
-    END IF;
-
-    -- Check if input column is part of primary key
-    SELECT COUNT(*) INTO v_column_exists
-    FROM information_schema.key_column_usage k
-    JOIN information_schema.table_constraints t ON k.constraint_name = t.constraint_name
-    WHERE k.table_schema = v_input_db 
-    AND k.table_name = v_input_table 
-    AND k.column_name = v_input_column
-    AND t.constraint_type = 'PRIMARY KEY';
-    
-    IF v_column_exists > 0 THEN
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Input column cannot be part of the primary key';
-    END IF;
-
-    -- Check if input table is empty
-    SET @sql = CONCAT('SELECT COUNT(*) FROM `', v_input_db, '`.`', v_input_table, '`');
-    PREPARE stmt FROM @sql;
-    EXECUTE stmt;
-    DEALLOCATE PREPARE stmt;
-
-    -- Check if input and output tables are the same
-    IF v_input_db = v_output_db AND v_input_table = v_output_table THEN
-        SET v_input_same_as_output = TRUE;
-
-        -- Check if output column already exists
-        SELECT COUNT(*) INTO v_column_exists
-        FROM information_schema.columns 
-        WHERE table_schema = v_output_db 
-        AND table_name = v_output_table 
-        AND column_name = v_output_column;
-
-        IF v_column_exists > 0 THEN
-            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Output column already exists in the table';
-        END IF;
-
-        -- Add vector column to existing table
-        SET v_sql = CONCAT('ALTER TABLE `', v_output_db, '`.`', v_output_table, '` 
-                           ADD COLUMN `', v_output_column, '` VECTOR');
-
-        -- Add details column if specified and doesn't exist
-        SELECT COUNT(*) INTO v_column_exists
-        FROM information_schema.columns 
-        WHERE table_schema = v_output_db 
-        AND table_name = v_output_table 
-        AND column_name = v_details_column;
-
-        IF v_column_exists = 0 THEN
-            SET v_sql = CONCAT(v_sql, ', ADD COLUMN `', v_details_column, '` TEXT');
-        END IF;
-
-        SET @sql = v_sql;
-        PREPARE stmt FROM @sql;
-        EXECUTE stmt;
-        DEALLOCATE PREPARE stmt;
-
-    ELSE
-        -- Create new output table
-        -- First check if output table already exists
-        SELECT COUNT(*) INTO v_table_exists
-        FROM information_schema.tables 
-        WHERE table_schema = v_output_db AND table_name = v_output_table;
-
-        IF v_table_exists > 0 THEN
-            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Output table already exists';
-        END IF;
-
-        -- Get primary key columns from input table
-        SET v_sql = CONCAT('CREATE TABLE `', v_output_db, '`.`', v_output_table, '` AS 
-                           SELECT ');
-
-        -- Add primary key columns
-        SELECT GROUP_CONCAT(CONCAT('`', column_name, '`') ORDER BY ordinal_position)
-        INTO @pk_columns
-        FROM information_schema.key_column_usage k
-        JOIN information_schema.table_constraints t ON k.constraint_name = t.constraint_name
-        WHERE k.table_schema = v_input_db 
-        AND k.table_name = v_input_table 
-        AND t.constraint_type = 'PRIMARY KEY';
-
-        SET v_sql = CONCAT(v_sql, @pk_columns, ' FROM `', v_input_db, '`.`', v_input_table, '`');
-
-        SET @sql = v_sql;
-        PREPARE stmt FROM @sql;
-        EXECUTE stmt;
-        DEALLOCATE PREPARE stmt;
-
-        -- Add vector column
-        SET v_sql = CONCAT('ALTER TABLE `', v_output_db, '`.`', v_output_table, '` 
-                           ADD COLUMN `', v_output_column, '` VECTOR,
-                           ADD COLUMN `', v_details_column, '` TEXT');
-
-        SET @sql = v_sql;
-        PREPARE stmt FROM @sql;
-        EXECUTE stmt;
-        DEALLOCATE PREPARE stmt;
-
-        -- Create primary key on new table
-        SET v_sql = CONCAT('ALTER TABLE `', v_output_db, '`.`', v_output_table, '` 
-                           ADD PRIMARY KEY (', @pk_columns, ')');
-
-        SET @sql = v_sql;
-        PREPARE stmt FROM @sql;
-        EXECUTE stmt;
-        DEALLOCATE PREPARE stmt;
-    END IF;
-
-    -- Process embeddings in batches using ML_EMBED_ROW
-    IF v_input_same_as_output THEN
-        -- Update same table with embeddings
-        SET v_sql = CONCAT('UPDATE `', v_output_db, '`.`', v_output_table, '` 
-                           SET `', v_output_column, '` = sys.ML_EMBED_ROW(`', v_input_column, '`, 
-                           JSON_OBJECT("model_id", "', v_model_id, '", "truncate", ', v_truncate, ')),
-                           `', v_details_column, '` = 
-                           CASE 
-                               WHEN `', v_input_column, '` IS NULL OR TRIM(`', v_input_column, '`) = "" 
-                               THEN "Empty or null input text"
-                               ELSE NULL 
-                           END
-                           WHERE `', v_input_column, '` IS NOT NULL AND TRIM(`', v_input_column, '`) != ""');
-    ELSE
-        -- Insert data with embeddings into new table
-        SELECT GROUP_CONCAT(CONCAT('s.`', column_name, '`') ORDER BY ordinal_position)
-        INTO @pk_columns_prefixed
-        FROM information_schema.key_column_usage k
-        JOIN information_schema.table_constraints t ON k.constraint_name = t.constraint_name
-        WHERE k.table_schema = v_input_db 
-        AND k.table_name = v_input_table 
-        AND t.constraint_type = 'PRIMARY KEY';
-
-        SET v_sql = CONCAT('INSERT INTO `', v_output_db, '`.`', v_output_table, '` 
-                           SELECT ', @pk_columns, ',
-                           sys.ML_EMBED_ROW(s.`', v_input_column, '`, 
-                           JSON_OBJECT("model_id", "', v_model_id, '", "truncate", ', v_truncate, ')) as `', v_output_column, '`,
-                           CASE 
-                               WHEN s.`', v_input_column, '` IS NULL OR TRIM(s.`', v_input_column, '`) = "" 
-                               THEN "Empty or null input text"
-                               ELSE NULL 
-                           END as `', v_details_column, '`
-                           FROM `', v_input_db, '`.`', v_input_table, '` s
-                           WHERE s.`', v_input_column, '` IS NOT NULL AND TRIM(s.`', v_input_column, '`) != ""');
-    END IF;
-
-    SET @sql = v_sql;
-    PREPARE stmt FROM @sql;
-    EXECUTE stmt;
-    DEALLOCATE PREPARE stmt;
-
-END$$
-
-DELIMITER ;
-```
+Options include `vector_store`, `schema`, `n_citations` (0..100), `distance_metric`
+(`COSINE|DOT|EUCLIDEAN|L2|MANHATTAN|L1`), `document_name`, `skip_generate`,
+`model_options`, `exclude_vector_store`, `exclude_document_name`,
+`retrieval_options` and `vector_store_columns`. The result JSON contains `text` and
+`citations` (segment, distance, document name, vector store). `sys.ML_RAG_TABLE`
+does the same for a table of queries. Recall ranking goes beyond raw distance, and
+`shannon_rag_context` covers the context-building path in the agent test suite.
+
+## 9.4 NL2SQL
+
+`sys.nl_sql(in_query_text, OUT out_output, in_options)` converts a natural-language
+question into a `SELECT` and optionally executes it, returning metadata about the
+generated statement. It uses `sys.ML_RETRIEVE_SCHEMA_METADATA` (schema, columns and
+index information) as the grounding context.
+
+## 9.5 Vector type and distance
+
+The server has a native `VECTOR` type used by embedding columns. Vector scans are
+supported with `COSINE`, `DOT`, `EUCLIDEAN`/`L2` and `MANHATTAN`/`L1` metrics; the
+vector scan iterator is part of the batch executor.
 
 # 10 Run MTRs
-MySQL test cases are used to make sure your features dont brake the others correctness.
+
+MySQL test cases are used to make sure your features do not break the correctness of
+the others. The Rapid engine lives in the `secondary_engine` suite, ML in `ml`, the
+agent runtime in `agent`.
+
+```bash
+cd mysql-test
+
+# one suite, no warnings, keep going
+./mtr --suite=secondary_engine --nowarnings --force --parallel=5
+
+# a few tests
+./mtr --suite=secondary_engine shannon_imcs_scan shannon_imcs_dml shannon_tpch
+
+# with sanitizers
+./mtr --suite=secondary_engine --sanitize
+
+# ML and agent suites
+./mtr --suite=ml --suite=agent --parallel=5
+
+# reproduce a suspected flake (repeat instead of trusting one pass)
+./mtr --suite=secondary_engine shannon_committed_binlog_coverage --repeat=6
 ```
-./mtr --suite=xxx--nowarnings --force --nocheck-testcases --retry=0 [--sanitize] --parallel=5
+
+Notes:
+
+- `--nocheck-testcases` skips the “missing .result” check; do not use it to hide a
+  missing golden file.
+- Tests that need DBUG only (`SET debug=...`, `DEBUG_SYNC`, the `RAPID_STATS` line)
+  are debug-only; knob- and renderer-based tests are expected to pass in **both**
+  build types, because that surface is published in release too.
+- Tests that touch ONNX models need the model files; in a local environment without
+  them use `--mysqld=--loose-rapid_schema_embedding=OFF` (some suites ship a
+  `-master.opt` doing exactly this).
+- Gunits live under `unittest/gunit/secondary_engine/`: `bitpack-t`,
+  `imcs_cu-t`, `imcs_imcu-t`, `imcs_table-t`, `imcs_column_statistics-t`,
+  `publish_frontier-t`, `rapid_art-t`, `hash_join-t`, `rapid_aggregate_order-t`,
+  `rapid_nested_loop-t`, `rapid_predicate_pushdown-t`, `rapid_storage_index-t`,
+  `rapid_bloom_filter-t`, `rapid_columnar_join_work-t`, `rapid_fixed_key_sort-t`,
+  `rapid_resources-t`, `rapid_ringbuffer-t`, `rapid_recovery_protocol-t`,
+  `transaction_journal_purge-t`, `simd_kernels-t`, `autopilot_helpers-t`,
+  `rapid_ml-t`.
+
+# 11 Recovery and durability
+
+Recovery is **per table** and has two lanes:
+
+1. **Fast lane** — restore a native columnar checkpoint, then replay the committed
+   MySQL binlog from the checkpoint's recorded boundary.
+2. **Slow lane** — reload the table from InnoDB and start propagation.
+
+Both lanes share one registration path: attach the change consumer, then publish the
+loaded-table share. Only after that does `performance_schema.rpd_table_id` expose the
+table, which is why that table is the “recovery complete” gate.
+
+## 11.1 Checkpoints
+
+- `rapid_reload_on_restart=ON` enables the background checkpoint scheduler
+  (`Recovery::CheckpointScheduler`), which performs a periodic sweep of `READ_ONLY`
+  IMCUs and on-demand checkpoints (enqueued after a primary reload).
+- `TablePersistenceManager` (`imcs/table0persistence.*`) writes immutable generations:
+  snapshots plus a manifest (`MANIFEST_MAGIC = 0x4E414D52`, v3), keeping
+  `kMaxRetainedGenerations = 2`. Manifest v2 is still readable; unsupported formats
+  force the source reload path.
+- The manifest records table id, generation, schema fingerprint, snapshot/persisted
+  SCNs, the committed binlog boundary (`BinlogPosition`) and, per IMCU, its state
+  (`NEVER_CHECKPOINTED` / `CHECKPOINTED`), snapshot sequence, size, CRC and file.
+- A checkpoint requires no pending notification and no uncommitted physical version.
+  Creation captures the source boundary and mutation versions under the notification
+  gate and all IMCU mutation locks, then releases them, streams each IMCU under that
+  IMCU's mutation lock, and finally re-validates the boundary/versions; any change
+  discards the generation. Durable publication happens after the locks are released.
+- `CheckpointStore` abstracts publish/restore/invalidate/erase; the default
+  `LocalCheckpointStore` uses the files written by `TablePersistenceManager`. Future
+  object-store providers must publish their manifest last and stage complete
+  generations locally.
+- Deleted rows survive a checkpoint correctly: `Imcu::deserialize()` rebuilds
+  `delete_count` from `del_mask->count_ones()` (the counter itself is not
+  serialized), and restored CUs rebuild varlen references and dictionaries by id.
+
+## 11.2 Startup
+
+Startup follows HeatWave's asynchronous recovery boundary: Rapid init establishes
+recovery ownership and starts the DD worker, which waits for MySQL
+`SERVER_OPERATING`, discovers persisted `secondary_load` tables and dispatches
+recovery jobs. MySQL can serve primary-engine requests while Rapid recovers. An AP
+table is published only after its restore/reload and propagation registration succeed;
+self-load waits until discovery and all recovery jobs finish.
+
+`RecoveryManager::scan_pending_recovery()` runs synchronously before connections are
+accepted and lists every table directory that holds checkpoints.
+`note_unregistered_change()` is called by the source-DML hook for a table that is not
+registered yet: if that table is pending, the on-disk image is durably revoked
+(`reload_required` marker + taint tree) so the restart reloads from the primary. With
+`rapid_reload_on_restart=OFF`, `revoke_all_on_disk()` revokes every image.
+
+## 11.3 Failure handling
+
+- A recovery job serializes through a per-table mutex and rechecks both “already
+  loaded” and revocation after acquiring source MDL.
+- Native replay always starts from a private restored image; a failed attempt discards
+  it rather than appending another replay to partially recovered rows.
+- A table with revoked eligibility or an inspection error stays unloaded until an
+  explicit `ALTER TABLE ... SECONDARY_LOAD`.
+- A propagation failure that cannot be undone quarantines the table
+  (`RpdTable::quarantine_propagation()`), which blocks offload with a clear reason.
+- `COMMITTED_BINLOG` quarantines a table with the same text regardless of which check
+  noticed a bad configuration first, so the message is deterministic.
+
+The safety boundary is explicit: Rapid keeps no source binlogs of its own, and a
+**failed post-commit Rapid write never fails the source commit**. It may only prevent
+an unsafe fast restore. The authoritative description is
+`storage/rapid_engine/recovery/README.md`.
+
+# 12 Observability and configuration
+
+## 12.1 Status variables
+
+`SHOW GLOBAL STATUS LIKE 'rapid%'` exposes runtime metrics only; configuration knobs
+are `SHOW VARIABLES LIKE 'rapid%'` (they are never mirrored into the status
+namespace, so a knob cannot shadow a metric).
+
+The exported status metrics are a single X-macro list in `ha_shannon_rapid.cc`
+(`RAPID_STATUS_VARS(X)`), so the struct field, the refresh and the `SHOW_VAR` entry
+cannot drift apart. Each entry is exported as `rapid_<export_name>`:
+
+| Name | Meaning |
+| --- | --- |
+| `rapid_mempool_capacity_bytes` | total size of the Rapid memory pool |
+| `rapid_mempool_used_bytes` | bytes currently handed out |
+| `rapid_mempool_failed_allocs` | allocations refused by the pool |
+| `rapid_loaded_tables` | tables currently registered in IMCS |
+| `rapid_total_rows` | rows resident in IMCS |
+| `rapid_estimated_compressed_size_bytes` | estimated resident columnar size |
+| `rapid_pop_tables_in_progress` | tables with propagation in flight |
+| `rapid_pop_data_remaining_bytes` | bytes still queued in the propagation ring |
+| `rapid_bg_queue_size` | background worker queue depth |
+| `rapid_bg_tasks_failed` | failed background tasks |
+| `rapid_query_rows_read_total` | rows read by Rapid scans |
+| `rapid_query_offload_total` | statements executed by Rapid |
+| `rapid_query_offload_fallback_total` | statements that fell back to InnoDB |
+
+Plus two hand-written entries and five summary renderers (`SHOW_*_FUNC`, which read
+live state on every call):
+
+- `rapid_mempool_usage_percentage` (double; environment dependent — tests should
+  assert presence/format, not a value) and `rapid_change_propagation_status`
+  (`ON`/`OFF`).
+- `rapid_sys_pool_status`, `rapid_parallel_worker_status`,
+  `rapid_resource_status`, `rapid_resource_plan`, `rapid_resource_io_status`.
+
+Deeper instrumentation (SIMD, dictionary masks, bit-packing, morsel workers, spills,
+late projection, checkpoints) lives in `RapidMonitor::Metrics`
+(`monitor/rapid_monitor.h`) and is exported through the telemetry metrics service
+(`monitor/rapid_telemetry.*`, registered by `ensure_rapid_metrics()`), not through
+`SHOW STATUS`. In debug builds the same counters are logged per statement:
+
+```sql
+SET SESSION debug = '+d,rapid_stats';   -- sampled in ha_rapid::reset()
+-- error log: RAPID_STATS [tag] field=delta ...
 ```
+
+## 12.2 `SHOW ENGINE INNODB STATUS`
+
+`Rapid` is a sub-engine of InnoDB, but `PopulatorImpl::print_info_impl()` is
+currently empty, so `SHOW ENGINE INNODB STATUS` does **not** include a Rapid
+section. Use `performance_schema.rpd_*` (§7) plus the status variables above.
+
+## 12.3 Configuration surface
+
+Public system variables (all `rapid_*`):
+
+| Group | Variables |
+| --- | --- |
+| Engine | `rapid_memory_size_max`, `rapid_reload_on_restart`, `rapid_schema_embedding`, `rapid_change_propagation_mode`, `rapid_use_dynamic_offload` |
+| Loading | `rapid_parallel_load_max`, `rapid_parallel_load_threshold`, `rapid_parallel_part_load_threshold`, `rapid_async_column_threshold` |
+| Execution | `rapid_parallel_workers`, `rapid_parallel_max_workers`, `rapid_query_sync_timeout_ms`, `rapid_window_spill_size_total`, `rapid_window_spill_size_max`, `rapid_sort_spill_size_max`, `rapid_materialize_spill_size_max` |
+| Resources | `rapid_resource_isolation`, `rapid_resource_ap_limit`, `rapid_resource_sync_limit`, `rapid_resource_maint_limit`, `rapid_resource_ap_group`, `rapid_resource_sync_group`, `rapid_resource_maint_group`, `rapid_resource_tp_group`, `rapid_resource_maint_user_group` |
+| Maintenance | `rapid_gc_interval_scn`, `rapid_gc_interval_seconds`, `rapid_purge_batch_size`, `rapid_min_versions_for_purge`, `rapid_purge_efficiency_threshold`, `rapid_max_purger_timeout` |
+| Self-load | `rapid_self_load_enabled`, `rapid_self_load_interval_seconds`, `rapid_self_load_skip_quiet_check`, `rapid_self_load_base_relation_fill_percentage` |
+
+Internal tuning knobs (`parallel_load_max`, `parallel_part_load_threshold`,
+`async_column_threshold`, `self_load_*`, `max_purger_timeout`, `purge_batch_size`,
+`min_versions_for_purge`, `purge_efficiency_threshold`, `gc_interval_scn`) are
+`MYSQL_SYSVAR` entries, documented as internal but visible in `SHOW VARIABLES`.
+
+# 13 Autopilot (self-load)
+
+`storage/rapid_engine/autopilot/loader.*` implements the background load/unload
+policy:
+
+- `Registry` tracks every candidate InnoDB table with an estimated size and a
+  stale/failure reason; it is also what feeds `performance_schema.rpd_mirror`.
+- `SelfLoadManager` runs a worker that:
+  - scores tables by importance (query count, execution time, decayed over time),
+  - only loads when the system is quiet (unless `rapid_self_load_skip_quiet_check`),
+  - respects a memory budget (`fits_memory_budget()`), filling the pool up to
+    `rapid_self_load_base_relation_fill_percentage`,
+  - unloads cold tables when space is needed,
+  - reconciles broken propagation by reloading (or quarantining) affected tables.
+- `rapid_self_load_interval_seconds` (default 86400) spaces the sweeps;
+  `rpd_tables.LOAD_TYPE` reports `USER` vs `SELF` so operators can tell why a table
+  is in memory.
+- Self-load and recovery reload do not hold `MDL_EXCLUSIVE` the way a user
+  `SECONDARY_LOAD` does; they coordinate through the load watermark and the
+  propagation queue instead.
